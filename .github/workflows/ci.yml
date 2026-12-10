@@ -13,7 +13,7 @@ jobs:
     name: Linux (fmt, clippy, test, audit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Linux GUI build dependencies
         run: |
@@ -36,16 +36,21 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      - name: Cargo audit
-        uses: rustsec/audit-check@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+
+      # Plain cargo audit: fails on vulnerabilities, reports unmaintained crates as
+      # warnings. Needs no write permission (rustsec/audit-check wanted checks: write).
+      - name: Cargo audit
+        run: cargo audit
 
   windows:
     name: Windows MSVC build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
