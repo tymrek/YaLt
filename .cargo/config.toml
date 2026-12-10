@@ -1,0 +1,4 @@
+# Static CRT on Windows MSVC so yalt.exe runs as a single self-contained
+# executable on stock Windows 10/11 without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

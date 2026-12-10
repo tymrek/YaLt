@@ -1,0 +1,103 @@
+# Changelog
+
+All notable changes to YaLt are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-10
+
+### Changed
+- **Project split and rename:** split `clusterwatch` out of vanityhost as a standalone
+  project, **YaLt** ("Yet another Log tool"); crate, binary, repository, and app ID are now
+  `yalt` (`tymrek/yalt`).
+- **Generic defaults and configurable `[[tabs]]`:** removed all vanityhost-specific defaults
+  (the old viewer, WireGuard and heartbeat defaults, and hard-coded viewer commands). Default
+  tabs now use generic `journalctl` and `uptime` commands over placeholder `user@198.51.100.10`,
+  and tabs are configured via `[[tabs]]` in `yalt.toml`. Moved the vanityhost viewer setup to
+  `docs/profiles/vanityhost.toml`.
+- **Config and state paths with migration fallback:** default config moved to
+  `~/.config/yalt/yalt.toml` (`%APPDATA%\yalt\yalt.toml` on Windows) and state moved to
+  `~/.local/state/yalt/digest-seen` (`%LOCALAPPDATA%\yalt\digest-seen` on Windows). If the new
+  file is missing, YaLt reads the legacy `clusterwatch` config/state path once and logs a
+  migration notice.
+- Added `yalt.desktop`, standalone `README.md`, `SECURITY.md`, `LICENSE-APACHE`,
+  `LICENSE-MIT`, and GitHub Actions CI/release workflows.
+
+## [0.1.11] - 2026-12-10
+
+### Added
+- Optional non-scrolling **Digest** tab (`digest_file`), polled every 60 s with partial-file
+  guard, turning red on DEFCON 3 or worse and persisting the seen SHA-256 hash (`sha2` crate)
+  across restarts.
+- Automatic reconnect backlog deduplication (`-n 20`) with a dim `--- reconnected ---` marker.
+- Windows x86_64 MSVC target (`wgpu` on Direct3D 12 / WARP, static CRT, built-in OpenSSH
+  lookup, `sc.exe` WireGuard status check).
+
+### Changed
+- Set `rust-version = "1.88"` (matching dependency MSRV) and re-resolved `Cargo.lock`
+  (`serde 1.0.230`, `pin-project-lite 0.2.19`, `toml_edit`).
+- Added dual license metadata (`MIT OR Apache-2.0`) and restricted the SR-36 `rsync -e`
+  key-path validation to non-Windows builds when `heartbeat_remote` is configured.
+
+## [0.1.10] - 2026-12-04
+
+### Security
+- Enforced `StrictHostKeyChecking=yes` directly on the `ssh` command line (SR-24) and
+  validated `heartbeat_key` paths against unsafe characters for `rsync -e` (SR-36).
+
+## [0.1.9] - 2026-12-02
+
+### Changed
+- Improved `--check` classification (`OK`, `QUIET`, `FAIL`), checking `ssh` `LogLevel=VERBOSE`
+  authentication before marking silent streams as `QUIET` and waiting on child exit status.
+
+## [0.1.8] - 2026-12-02
+
+### Added
+- Configuration file loading (`--config FILE` or default config path) removing all compiled-in
+  host values.
+- Headless `--check [SECONDS]` connection test mode.
+
+## [0.1.7] - 2026-12-02
+
+### Fixed
+- Sticky follow mode, `Home`/`End`/`PgUp`/`PgDn` keyboard navigation, scrollbar drag handling,
+  and a crash when clearing a tab with an active selection.
+
+## [0.1.6] - 2026-12-01
+
+### Added
+- Clickable URL detection and right-click open/copy actions on log lines.
+
+## [0.1.5] - 2026-11-30
+
+### Added
+- Multi-line selection (click, Ctrl+click, Shift+click, drag) with sequence-stable selection
+  across ring-buffer eviction.
+
+## [0.1.4] - 2026-11-30
+
+### Changed
+- Wide-line horizontal scrolling support for untruncated log streams.
+
+## [0.1.3] - 2026-11-30
+
+### Added
+- Periodic DNS check tab support (`Kind::Every`).
+
+## [0.1.2] - 2026-11-30
+
+### Fixed
+- Refined clipboard copy and X11 PRIMARY selection mirroring.
+
+## [0.1.1] - 2026-11-30
+
+### Added
+- Copy actions for selected lines, IP addresses, and URLs.
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- Initial `eframe`/`egui` tabbed SSH log viewer with ANSI colour rendering, activity/alert
+  tab highlights, WireGuard check, and status-bar heartbeat support.

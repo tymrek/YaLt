@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=YaLt
+GenericName=SSH Log Viewer
+Comment=Yet another Log tool — tail remote logs over SSH in tabs
+Exec=yalt
+Icon=utilities-terminal
+Terminal=false
+Categories=System;Monitor;Network;
+Keywords=log;ssh;tail;journal;monitor;
+StartupWMClass=yalt

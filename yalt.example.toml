@@ -1,0 +1,41 @@
+# YaLt settings. Copy to ~/.config/yalt/yalt.toml on Linux or
+# %APPDATA%\yalt\yalt.toml on Windows (or pass --config FILE) and set your values.
+# Every key is optional; these are generic defaults with placeholder addresses.
+# Keep real host settings out of version control (yalt.toml is git-ignored).
+
+title = "YaLt · example.com"            # window title
+
+# What ssh connects to: an alias from ~/.ssh/config or user@address.
+ssh_host = "user@198.51.100.10"
+ssh_args = []                           # e.g. ["-i", "~/.ssh/id_ed25519"]
+
+# Optional WireGuard check before connecting; wg_unit is started on Linux if down at launch.
+# Leave "" (default) to skip WireGuard checks.
+wg_interface = ""                       # e.g. "wg0"
+wg_unit      = ""                       # e.g. "wg-quick@wg0"
+
+# Optional rsync source for a status-bar heartbeat file (Linux only; "" = disabled).
+heartbeat_remote = ""                   # e.g. "status@198.51.100.10:heartbeat"
+heartbeat_key    = ""                   # e.g. "~/.ssh/status_ed25519"
+
+# Optional local digest file written atomically by a nightly digest job ("" = hide Digest tab).
+digest_file = ""
+
+# Tabs to open: each runs one remote command over ssh.
+# mode = "stream" tails continuously (appends `-n 200` on first connect and `-n 20` on
+# reconnect unless append_lines_flag = false). mode = "every" re-runs every interval_secs.
+[[tabs]]
+title   = "System"
+command = "journalctl -f"
+mode    = "stream"
+
+[[tabs]]
+title   = "Auth"
+command = "journalctl -u ssh -f"
+mode    = "stream"
+
+[[tabs]]
+title         = "Status"
+command       = "uptime"
+mode          = "every"
+interval_secs = 60

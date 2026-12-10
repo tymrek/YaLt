@@ -1,0 +1,53 @@
+# Example YaLt profile for a vanityhost cluster.
+# Copy to ~/.config/yalt/yalt.toml (Linux) or %APPDATA%\yalt\yalt.toml (Windows)
+# and replace the placeholder addresses and key paths with your cluster's values.
+
+title = "YaLt · example.com"
+
+# Restricted viewer account over WireGuard (phases/09-viewers.sh, forced command vh-view).
+ssh_host = "viewer@198.51.100.10"
+ssh_args = []                           # e.g. ["-i", "~/.ssh/viewer_ed25519"]
+
+# WireGuard interface and systemd unit (on Windows, set wg_interface to your tunnel name
+# and leave wg_unit = "").
+wg_interface = "wg0"
+wg_unit      = "wg-quick@wg0"
+
+# Optional logmon heartbeat over rsync (Linux operator workstation only; leave "" on Windows).
+heartbeat_remote = "logmon@198.51.100.11:defcon/heartbeat"
+heartbeat_key    = "~/.ssh/logmon_ed25519"
+
+# Optional local digest written atomically by vh-digest ("" hides the Digest tab).
+digest_file = "~/.local/state/vh-digest/latest.txt"
+
+[[tabs]]
+title   = "Web · www"
+command = "weblog -w"
+mode    = "stream"
+
+[[tabs]]
+title   = "Telescope · host"
+command = "scopelog"
+mode    = "stream"
+
+[[tabs]]
+title   = "Honeypot · honey"
+command = "honeylog"
+mode    = "stream"
+
+[[tabs]]
+title   = "defcon · logmon"
+command = "defconlog"
+mode    = "stream"
+
+[[tabs]]
+title         = "Attack check"
+command       = "attackcheck 10"
+mode          = "every"
+interval_secs = 60
+
+[[tabs]]
+title         = "DNS · ns"
+command       = "dnscheck"
+mode          = "every"
+interval_secs = 300
