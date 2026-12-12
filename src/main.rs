@@ -1562,10 +1562,12 @@ fn mark_urls(job: &mut LayoutJob, link: Color32) {
     }
     let mut out = Vec::new();
     for sec in job.sections.drain(..) {
-        let mut cuts = vec![sec.byte_range.start, sec.byte_range.end];
+        let sec_start = usize::from(sec.byte_range.start);
+        let sec_end = usize::from(sec.byte_range.end);
+        let mut cuts = vec![sec_start, sec_end];
         for u in &urls {
             for b in [u.start, u.end] {
-                if b > sec.byte_range.start && b < sec.byte_range.end {
+                if b > sec_start && b < sec_end {
                     cuts.push(b);
                 }
             }
@@ -1580,7 +1582,8 @@ fn mark_urls(job: &mut LayoutJob, link: Color32) {
             }
             out.push(egui::text::LayoutSection {
                 leading_space: 0.0_f32,
-                byte_range: w[0]..w[1],
+                wrap_indent: 0.0_f32,
+                byte_range: egui::text::ByteIndex(w[0])..egui::text::ByteIndex(w[1]),
                 format: f,
             });
         }
@@ -1900,7 +1903,8 @@ fn format_copy_note(text: &str, what: &str, primary_status: Option<bool>) -> Str
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.drain();
         // Fetch last frame's in-line text selection for PRIMARY on Linux/X11.
         #[cfg(target_os = "linux")]
@@ -1920,7 +1924,7 @@ impl eframe::App for App {
             Color32::from_gray(30)
         };
 
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+        egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for i in 0..self.tabs.len() {
                     let t = &self.tabs[i];
@@ -1946,7 +1950,7 @@ impl eframe::App for App {
             });
         });
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        egui::Panel::bottom("status").show(ui, |ui| {
             let h = self.health.lock().unwrap().clone();
             ui.horizontal(|ui| {
                 #[cfg(windows)]
@@ -2070,8 +2074,11 @@ impl eframe::App for App {
         let drag_multi = &mut self.drag_multi;
         let mut new_filter: Option<String> = None;
         let mut persist_seen: Option<String> = None;
-        let text_sel = egui::text_selection::LabelSelectionState::load(ctx).has_selection();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let text_sel = ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        egui::CentralPanel::default().show(ui, |ui| {
             let t = &mut self.tabs[self.sel];
             t.unread = 0;
             if let Some(hash) = acknowledge_alert(t) {
@@ -2194,9 +2201,10 @@ impl eframe::App for App {
                 if esc {
                     t.picked.clear();
                     t.anchor = None;
-                    let mut st = egui::text_selection::LabelSelectionState::load(ui.ctx());
-                    st.clear_selection();
-                    st.store(ui.ctx());
+                    ui.ctx()
+                        .plugin::<egui::text_selection::LabelSelectionState>()
+                        .lock()
+                        .clear_selection();
                 }
                 // A text selection inside a line wins: egui copies it itself.
                 if copy && !auto && !text_sel && !t.picked.is_empty() {
@@ -2223,7 +2231,12 @@ impl eframe::App for App {
             // A wheel or touchpad scroll upwards over the log un-pins at once (smooth scrolling
             // would otherwise deliver it in pieces too small to escape the pin).
             if ui.ui_contains_pointer()
-                && ui.input(|i| i.raw_scroll_delta.y > 0.0 || i.smooth_scroll_delta.y > 0.0)
+                && ui.input(|i| {
+                    i.smooth_scroll_delta.y > 0.0
+                        || i.events.iter().any(
+                            |e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y > 0.0),
+                        )
+                })
             {
                 t.pinned = false;
             }
@@ -2321,22 +2334,22 @@ impl eframe::App for App {
                                 .clicked()
                             {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Copy link").clicked() {
                                 to_copy = Some(url.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         let ips = find_ips(line);
                         for ip in &ips {
                             if ui.button(format!("Copy {ip}")).clicked() {
                                 to_copy = Some(ip.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button(format!("Filter on {ip}")).clicked() {
                                 new_filter = Some(ip.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         if !ips.is_empty() {
@@ -2344,7 +2357,7 @@ impl eframe::App for App {
                         }
                         if ui.button("Copy line").clicked() {
                             to_copy = Some(strip_ansi(line));
-                            ui.close_menu();
+                            ui.close();
                         }
                         if t.picked.len() > 1
                             && ui
@@ -2352,7 +2365,7 @@ impl eframe::App for App {
                                 .clicked()
                         {
                             to_copy = Some(picked_text(t));
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
@@ -2378,7 +2391,7 @@ impl eframe::App for App {
                     }
                 }
             });
-            t.offset = out.state.offset.y;
+            t.offset = out.state.clamped_offset().y;
             t.view_h = out.inner_rect.height();
             if !frozen {
                 // At (or within a line of) the bottom = pinned; anywhere else = reading history.
@@ -2405,14 +2418,14 @@ impl eframe::App for App {
         if let Some(text) = to_copy {
             ctx.copy_text(text);
         }
-        self.mirror_to_primary(ctx, auto);
+        self.mirror_to_primary(&ctx, auto);
 
         // Line sweep in progress: drop egui's partial text highlight so only whole lines show.
         if self.drag_multi {
-            let mut st = egui::text_selection::LabelSelectionState::load(ctx);
+            let plugin = ctx.plugin::<egui::text_selection::LabelSelectionState>();
+            let mut st = plugin.lock();
             if st.has_selection() {
                 st.clear_selection();
-                st.store(ctx);
             }
         }
         // Whatever was just selected becomes PRIMARY (middle-click) on X11/Linux only.
@@ -2449,7 +2462,10 @@ impl eframe::App for App {
                     self.note(&text, "selected (middle-click pastes)", Some(ok));
                 }
             } else if text_sel
-                || egui::text_selection::LabelSelectionState::load(ctx).has_selection()
+                || ctx
+                    .plugin::<egui::text_selection::LabelSelectionState>()
+                    .lock()
+                    .has_selection()
             {
                 // Text selected inside one line: have egui hand it over next frame.
                 self.auto_primary_next = true;
@@ -2636,7 +2652,7 @@ fn native_options(title: &str) -> eframe::NativeOptions {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     use eframe::wgpu;
 
-    let mut setup = WgpuSetupCreateNew::default();
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
     // Prefer Direct3D 12 on Windows: works on hardware GPUs and automatically falls back to
     // Microsoft's built-in WARP software rasteriser on VMs, RDP, and basic display drivers
     // (where Windows' GDI OpenGL is only 1.1 and glow cannot start).
@@ -2677,6 +2693,7 @@ fn native_options(title: &str) -> eframe::NativeOptions {
         required_limits: wgpu::Limits::downlevel_webgl2_defaults()
             .using_resolution(adapter.limits()),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
     });
 
     eframe::NativeOptions {
