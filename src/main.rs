@@ -8,6 +8,8 @@
 //! (falling back once to the legacy `~/.config/clusterwatch/config.toml` if the new path is
 //! missing). Tabs highlight on new activity and turn red when configured checks report problems.
 
+mod version;
+
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -2630,6 +2632,14 @@ fn run_check(secs: u64) -> i32 {
     }
 }
 
+fn version_suffix() -> String {
+    version::format_version_suffix(env!("CARGO_PKG_VERSION"), option_env!("YALT_GIT_DESCRIBE"))
+}
+
+fn version_line() -> String {
+    version::format_version_line(env!("CARGO_PKG_VERSION"), option_env!("YALT_GIT_DESCRIBE"))
+}
+
 fn print_help() {
     println!(
         "YaLt {} — Yet another Log tool (tail remote logs over SSH in tabs)\n\n\
@@ -2642,7 +2652,7 @@ fn print_help() {
            --check [SECONDS]  headless connection check for all tabs (default 20 s), no window\n  \
            -h, --help         print this help and exit\n  \
            -V, --version      print version and exit",
-        env!("CARGO_PKG_VERSION"),
+        version_suffix(),
         default_config_path()
     );
 }
@@ -2743,7 +2753,7 @@ fn main() {
         return;
     }
     if args.iter().skip(1).any(|a| a == "-V" || a == "--version") {
-        println!("yalt {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version_line());
         return;
     }
     let (config, path) = match load_config() {
@@ -3722,5 +3732,92 @@ SERVICE_NAME: WireGuardTunnel$office
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_formatting_and_validation() {
+        use super::version::{format_version_line, format_version_suffix, sanitize_git_describe};
+
+        // Clean exact release tag matches Cargo.toml version -> no git suffix
+        assert_eq!(format_version_line("0.3.0", Some("v0.3.0")), "yalt 0.3.0");
+        assert_eq!(format_version_suffix("0.3.0", Some("v0.3.0\n")), "0.3.0");
+
+        // Commits after a tag
+        assert_eq!(
+            format_version_line("0.2.0", Some("v0.2.0-2-gab2aa0c")),
+            "yalt 0.2.0 (git v0.2.0-2-gab2aa0c)"
+        );
+
+        // Dirty working tree (on tag or after tag)
+        assert_eq!(
+            format_version_line("0.2.0", Some("v0.2.0-dirty")),
+            "yalt 0.2.0 (git v0.2.0-dirty)"
+        );
+        assert_eq!(
+            format_version_line("0.2.0", Some("v0.2.0-2-gab2aa0c-dirty")),
+            "yalt 0.2.0 (git v0.2.0-2-gab2aa0c-dirty)"
+        );
+
+        // Missing git / None / empty / bare whitespace
+        assert_eq!(
+            format_version_line("0.2.0", None),
+            "yalt 0.2.0 (git unknown)"
+        );
+        assert_eq!(
+            format_version_line("0.2.0", Some("")),
+            "yalt 0.2.0 (git unknown)"
+        );
+        assert_eq!(
+            format_version_line("0.2.0", Some("\n")),
+            "yalt 0.2.0 (git unknown)"
+        );
+
+        // Tag / Cargo.toml version mismatch must show both, never hide it
+        assert_eq!(
+            format_version_line("0.2.0", Some("v0.3.0")),
+            "yalt 0.2.0 (git v0.3.0)"
+        );
+        assert_eq!(
+            format_version_line("0.2.0", Some("0.2.0")),
+            "yalt 0.2.0 (git 0.2.0)"
+        );
+
+        // Hostile characters must fail closed to "unknown"
+        for hostile in [
+            "v0.2.0;rm -rf /",
+            "v0.2.0\nevil",
+            "v0.2.0\x1b[31mred",
+            "v0.2.0 $(id)",
+            "v0.2.0/../../etc",
+            "v0.2.0 space",
+            "v0.2.0\0nul",
+            "v0.2.0-é",
+            "v0.2.0`id`",
+            "v0.2.0\"quote\"",
+        ] {
+            assert_eq!(
+                sanitize_git_describe(Some(hostile)),
+                "unknown",
+                "hostile input {hostile:?} was accepted"
+            );
+            assert_eq!(
+                format_version_line("0.2.0", Some(hostile)),
+                "yalt 0.2.0 (git unknown)"
+            );
+        }
+
+        // Exact 64-byte boundary accepted; 65 bytes rejected
+        let exact_64 = "a".repeat(64);
+        assert_eq!(sanitize_git_describe(Some(&exact_64)), exact_64);
+        assert_eq!(
+            format_version_line("0.2.0", Some(&exact_64)),
+            format!("yalt 0.2.0 (git {exact_64})")
+        );
+        let over_64 = "a".repeat(65);
+        assert_eq!(sanitize_git_describe(Some(&over_64)), "unknown");
+        assert_eq!(
+            format_version_line("0.2.0", Some(&over_64)),
+            "yalt 0.2.0 (git unknown)"
+        );
     }
 }

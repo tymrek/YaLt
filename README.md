@@ -69,6 +69,19 @@ yalt --help | --version
   configured tab once and prints `SUMMARY` lines (`OK` / `QUIET` / `FAIL`). Exits `0` when
   no tab failed, `1` on failure, `2` if WireGuard is down or config is invalid/missing.
 
+### Which version am I running?
+
+Run `yalt --version` (also shown at the top of `yalt --help`):
+
+- **Clean release build** (built from an exact `v<version>` tag): `yalt 0.3.0`
+- **Development or modified build** (commits after a tag, uncommitted changes, or tag mismatch):
+  `yalt 0.2.0 (git v0.2.0-2-gab2aa0c)`, with `-dirty` when the working tree was modified
+- **Built without git metadata** (e.g. from a source tarball): `yalt 0.2.0 (git unknown)`
+
+The `--version` string is **informational only** — anyone compiling a binary can set an arbitrary
+string. To verify a downloaded release binary, check its SHA-256 hash against the release's
+`SHA256SUMS` file.
+
 ---
 
 ## Configuration reference

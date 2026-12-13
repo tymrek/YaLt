@@ -16,6 +16,14 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "tag=${GITHUB_REF_NAME} cargo_version=${ver}"
+          [ -n "$ver" ] && [ "${GITHUB_REF_NAME}" = "v${ver}" ]
 
       - name: Install Linux GUI build dependencies
         run: |
@@ -29,6 +37,13 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Verify release binary --version
+        run: |
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          got=$(./target/x86_64-unknown-linux-gnu/release/yalt --version)
+          echo "expected: yalt ${ver} | got: ${got}"
+          [ "$got" = "yalt ${ver}" ]
 
       - name: Check required glibc (fail above 2.35)
         run: |
@@ -51,6 +66,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Write-Host "tag=$($env:GITHUB_REF_NAME) cargo_version=$ver"
+          if ([string]::IsNullOrEmpty($ver) -or $env:GITHUB_REF_NAME -ne "v$ver") {
+            Write-Error "Release tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version 'v$ver'"
+            exit 1
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -59,6 +86,17 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Verify release binary --version
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $got = (& .\target\x86_64-pc-windows-msvc\release\yalt.exe --version).Trim()
+          Write-Host "expected: yalt $ver | got: $got"
+          if ($got -ne "yalt $ver") {
+            Write-Error "Unexpected --version output: '$got' (expected 'yalt $ver')"
+            exit 1
+          }
 
       - name: Stage artifact
         shell: pwsh
