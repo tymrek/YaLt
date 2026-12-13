@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Bumped `eframe`/`egui` from `0.31` to `0.38` (and Windows `wgpu` from `24` to `30`), which switches font rendering to the fontations stack and removes the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and yanked `owned_ttf_parser` dependencies.
+- Raised minimum supported Rust (`rust-version`) from `1.88` to `1.95`, required by eframe/egui 0.38.
+
 ### Fixed
 - `yalt --version` and `yalt --help` now embed the compile-time `git describe` identity via
   `build.rs` (2026-12-12): clean release builds on exact tag `v<version>` print `yalt <version>`,

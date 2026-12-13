@@ -34,7 +34,7 @@ page and verify it against `SHA256SUMS`:
 
 ### From source (`cargo install --git`)
 
-Requires Rust **1.88** or newer (`rustup` stable; Debian 13's packaged `rustc` is older).
+Requires Rust **1.95** or newer (`rustup` stable; Debian 13's packaged `rustc` is older).
 
 ```sh
 cargo install --git https://github.com/tymrek/yalt --locked
