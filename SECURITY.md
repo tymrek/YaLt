@@ -33,6 +33,8 @@ system `ssh` (and, optionally on Linux, `rsync` for a status-bar heartbeat):
 - **Local state permissions.** The seen-digest SHA-256 hash (`digest-seen`) is written
   atomically with mode `0600` inside a `0700` state directory on Unix; no digest body text
   is stored in state.
+- **Release verification.** `yalt --version` is informational only; always verify downloaded
+  release binaries by checking their SHA-256 against the release's `SHA256SUMS` file.
 
 Out of scope:
 - Compromises of the remote host or local workstation outside YaLt's own invocation of `ssh`,

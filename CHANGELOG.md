@@ -5,6 +5,16 @@ All notable changes to YaLt are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `yalt --version` and `yalt --help` now embed the compile-time `git describe` identity via
+  `build.rs` (2026-12-12): clean release builds on exact tag `v<version>` print `yalt <version>`,
+  while commits after a tag, dirty working trees, tag/version mismatches, or builds without git
+  metadata print `yalt <version> (git <describe>)` or `yalt <version> (git unknown)`. The release
+  workflow verifies that the release tag matches `Cargo.toml` and that the built binaries print
+  exactly `yalt <version>`.
+
 ## [0.2.0] - 2026-12-10
 
 ### Changed
