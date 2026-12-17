@@ -4,9 +4,10 @@
 
 **Do not open a public issue or pull request for a security vulnerability.**
 
-Report vulnerabilities privately to:
-
-- Contact: `TODO-security-contact`
+Report it privately through GitHub: open this repository's **Security** tab and choose
+**Report a vulnerability**, or go straight to
+<https://github.com/tymrek/YaLt/security/advisories/new>. Only you and the maintainer can
+see the report.
 
 Please include:
 - affected file path and version or commit (`yalt --version` or `git rev-parse --short HEAD`);
@@ -20,7 +21,7 @@ You will receive an acknowledgement and coordination on a fix and disclosure tim
 ## Security model & scope
 
 YaLt runs on the operator's workstation and connects to remote servers solely through your
-system `ssh` (and, optionally on Linux, `rsync` for a status-bar heartbeat):
+system `ssh` (and, optionally, `rsync` for a status-bar heartbeat; never on Windows):
 
 - **SSH keys stay in your agent or on disk.** YaLt never parses private keys or embeds an
   SSH library; it invokes `ssh` directly via OS argv (never through `sh -c` or `cmd /c`)
