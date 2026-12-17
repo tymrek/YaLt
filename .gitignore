@@ -2,3 +2,6 @@ target/
 yalt.toml
 clusterwatch.toml
 !.cargo/config.toml
+
+# Agent task files and reports: never tracked
+.prompts/
