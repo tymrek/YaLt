@@ -2,6 +2,24 @@
 
 Read this first. Newest entry at the top.
 
+## 2026-12-20T06:54-05:00: fix silent-stream stalls, pipe deadlocks, and add debug logging
+
+- **State:** investigated owner's silent-stream stall report ("window looked fine, data wasn't updating").
+  Reproduced and fixed 4 silent-stream causes in `src/main.rs` (unread 64 KiB `stderr` pipe deadlock,
+  non-UTF-8 byte killing the stdout reader and hanging `spawn_stream` in `err.read_to_string()` /
+  `--check` in `child.wait()`, missing staleness timeout/reconnect on hung remote commands, and
+  unbounded blocking in `mode = "every"` and `rsync` heartbeat), plus moved WireGuard `systemctl`
+  calls off the UI thread, bounded per-tab queues/drains, and wrapped all worker threads in
+  panic-catching supervisors. Added timestamped connection-lifecycle logging (`--debug`,
+  `--debug-log FILE`, `YALT_DEBUG_LOG` in `src/debug_log.rs`) and "If YaLt freezes" instructions in
+  `README.md`. 40 unit/regression tests and `cargo clippy --all-targets -- -D warnings` pass on Linux.
+- **Work in progress:** branch `fix/stall` off `main` (`241ceae`), not merged or pushed.
+- **Open questions:**
+  - `SECURITY.md` still has no "Supported versions" section (carried from 2026-12-17).
+  - Windows cross-compilation (`x86_64-pc-windows-msvc`) was not run in this session (Linux host only).
+- **Next steps:** owner reviews `fix/stall` and `.prompts/neon-report.md`, optionally enables
+  `YALT_DEBUG_LOG=1` or `--debug` during normal use, then merges and pushes when satisfied.
+
 ## 2026-12-17T16:37-05:00: security contact in SECURITY.md
 
 - **State:** `SECURITY.md` now sends reports through GitHub's private vulnerability reporting (enabled by the owner,

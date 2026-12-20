@@ -7,11 +7,38 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Connection-lifecycle debug logging via `--debug`, `--debug-log FILE`, or `YALT_DEBUG_LOG`
+  (`src/debug_log.rs`, 2026-12-20): writes UTC ISO-8601 timestamped state transitions (without
+  log payloads or secrets) to `$XDG_STATE_HOME/yalt/debug.log` (mode `0600`, rotated at 5 MiB).
+- Configurable stream staleness timeout (`stale_secs`, default `300`, overridable per `[[tabs]]`),
+  per-source silence display (`live · no data for N s`), degraded-tab `[!]` indicator and status
+  tooltips, and a manual **reconnect** button on stream tabs.
+- Configurable command timeout (`timeout_secs`) for `mode = "every"` tabs (default
+  `interval_secs` clamped to `30..=300`).
+- "If YaLt freezes" diagnostic checklist in `README.md`.
+
 ### Changed
 - Bumped `eframe`/`egui` from `0.31` to `0.38` (and Windows `wgpu` from `24` to `30`), which switches font rendering to the fontations stack and removes the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and yanked `owned_ttf_parser` dependencies.
 - Raised minimum supported Rust (`rust-version`) from `1.88` to `1.95`, required by eframe/egui 0.38.
+- Replaced fixed 10 s reconnect retries with exponential backoff (`2 s → 4 s → 8 s → 16 s → 30 s`,
+  reset after a healthy session) and non-blocking bounded per-tab queues (`MAX_DRAIN_PER_FRAME = 500`).
 
 ### Fixed
+- **Silent-stream stalls and pipe deadlocks (2026-12-20):**
+  - Drained `ssh` `stderr` concurrently into a bounded ring buffer so >64 KiB of stderr output
+    can no longer fill the OS pipe buffer and deadlock `stdout` while status stays `"live"`.
+  - Replaced `BufRead::lines().map_while(Result::ok)` with a bounded lossy UTF-8 line reader
+    (`64 KiB` cap) in stream workers, `every` workers, and `--check`, preventing a single invalid
+    UTF-8 byte from silently killing the stdout reader thread and blocking `spawn_stream` forever
+    on `err.read_to_string()` (or hanging `--check` in `child.wait()`).
+  - Added staleness detection (`stale_secs`), child kill/reap on stall/EOF/shutdown, detached
+    reader handles on forced kill (so orphaned grandchildren cannot block recovery), and
+    panic-catching supervisor loops for all worker threads with visible UI error status.
+  - Added bounded timeouts and child tracking to `mode = "every"` and `rsync` heartbeat checks
+    (plus `ServerAliveInterval=15` / `ServerAliveCountMax=3` on heartbeat `ssh`).
+  - Moved startup and button-triggered WireGuard `systemctl start` calls off the UI thread and
+    removed panicking `.lock().unwrap()` calls across worker and UI threads.
 - `yalt --version` and `yalt --help` now embed the compile-time `git describe` identity via
   `build.rs` (2026-12-12): clean release builds on exact tag `v<version>` print `yalt <version>`,
   while commits after a tag, dirty working trees, tag/version mismatches, or builds without git

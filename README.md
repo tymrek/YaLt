@@ -53,7 +53,7 @@ cargo build --release --locked
 ## Usage
 
 ```text
-yalt [--config FILE] [--tab N] [--check [SECONDS]]
+yalt [--config FILE] [--tab N] [--debug | --debug-log FILE] [--check [SECONDS]]
 yalt --help | --version
 ```
 
@@ -65,6 +65,12 @@ yalt --help | --version
     fallback applies to `digest-seen` in `$XDG_STATE_HOME/yalt/digest-seen`
     (`~/.local/state/yalt/digest-seen` on Linux, `%LOCALAPPDATA%\yalt\digest-seen` on Windows).
 - `--tab N` — initial 0-based tab index.
+- `--debug` / `--debug-log FILE` (or environment variable `YALT_DEBUG_LOG=1` / `YALT_DEBUG_LOG=FILE`) —
+  append timestamped UTC ISO-8601 connection state transitions (`spawn`, `first_line`, `quiet`,
+  `stale_timeout`, `manual_reconnect`, `disconnected`, `every_timeout`, `worker_panic`, `shutdown`)
+  to a log file (default `$XDG_STATE_HOME/yalt/debug.log` or `~/.local/state/yalt/debug.log` on
+  Linux, `%LOCALAPPDATA%\yalt\debug.log` on Windows; mode `0600` inside `0700` on Unix, rotated
+  at 5 MiB). Remote log-line contents, credentials, and SSH keys are never written to the debug log.
 - `--check [SECONDS]` — headless connection test (default 20 s, no GUI window); runs every
   configured tab once and prints `SUMMARY` lines (`OK` / `QUIET` / `FAIL`). Exits `0` when
   no tab failed, `1` on failure, `2` if WireGuard is down or config is invalid/missing.
@@ -99,6 +105,7 @@ Copy [yalt.example.toml](yalt.example.toml) to `~/.config/yalt/yalt.toml` (or
 | `heartbeat_remote` | `""` | Optional Linux `rsync` source for status-bar health metrics (`level=`, `defcon=`, `disk_pct=`). `""` disables it. |
 | `heartbeat_key` | `""` | SSH key passed to `rsync -e` when `heartbeat_remote` is set. |
 | `digest_file` | `""` | Optional path to a locally updated digest file; enables the **Digest** tab when set. |
+| `stale_secs` | `300` | Silence timeout in seconds before a stream tab recycles its SSH session (`0` disables forced reconnect while still showing `"live · no data for N s"`). |
 | `[[tabs]]` | `System`, `Auth`, `Status` | Ordered list of tabs to open (fields below). |
 
 Each `[[tabs]]` entry supports:
@@ -110,6 +117,55 @@ Each `[[tabs]]` entry supports:
 | `mode` | `"stream"` | `"stream"` (tail continuously with reconnect deduplication) or `"every"` (re-run periodically). |
 | `interval_secs` | `60` | Re-run interval in seconds when `mode = "every"` (`>= 1`). |
 | `append_lines_flag` | `true` | When `mode = "stream"`, append `-n 200` on first connect and `-n 20` on reconnect (set `false` if your remote command does not accept a trailing `-n`). |
+| `stale_secs` | *(global `stale_secs`)* | Optional per-tab silence timeout override for `mode = "stream"` (e.g. `0` on a quiet tab or `60` on a busy tab). |
+| `timeout_secs` | `interval_secs` clamped to `30..=300` | Optional command timeout in seconds for `mode = "every"` (`>= 1`); hung commands are killed and retried on the next tick. |
+
+### Reconnects, staleness detection, and resume guarantees
+
+- **Dead transport detection:** every `ssh` invocation sets `ConnectTimeout=10`,
+  `ServerAliveInterval=15`, and `ServerAliveCountMax=3` (~45 s detection for half-open TCP or
+  dropped WireGuard tunnels). `rsync` heartbeats use the same SSH keepalives plus a 30 s outer
+  timeout.
+- **Silent-stream detection:** after 30 s with no output, a stream tab displays
+  `live · no data for N s`. Once `stale_secs` elapses (default 300 s), YaLt kills and reaps the
+  `ssh` child and reconnects with exponential backoff (`2 s → 4 s → 8 s → 16 s → 30 s`, reset
+  after a healthy session). You can also click **reconnect** in any stream tab at any time.
+- **What resume can and cannot guarantee:** when `append_lines_flag = true`, reconnects pass
+  `-n 20` and deduplicate overlapping lines against the last 20 lines shown, avoiding duplicates
+  and recovering up to 20 lines written during the gap (quiet staleness refreshes suppress the
+  `--- reconnected ---` marker when no gap occurred). Lines beyond a 20-line burst during an
+  outage, or gaps on commands with `append_lines_flag = false`, cannot be replayed because YaLt
+  runs generic read-only remote commands without remote cursor state.
+
+---
+
+## If YaLt freezes
+
+If YaLt appears stuck (either unresponsive UI or streams not updating), **capture diagnostics
+before restarting it**:
+
+1. Find the PID:
+   ```sh
+   pgrep -a yalt
+   ```
+2. Capture thread backtraces of `yalt` (use whichever tool is installed):
+   ```sh
+   eu-stack -p <pid>
+   # or:
+   gdb -p <pid> -batch -ex "thread apply all bt"
+   ```
+3. Check `yalt`'s child `ssh` processes and TCP sockets:
+   ```sh
+   pstree -ap <pid>
+   ss -tnp | grep -E "pid=<pid>|ssh"
+   ```
+4. Check the connection debug log (enable permanently with `--debug` or `YALT_DEBUG_LOG=1` in
+   your launcher):
+   ```sh
+   tail -n 100 ~/.local/state/yalt/debug.log
+   ```
+   Also note whether the window itself was responsive (silent stream) or completely frozen
+   (UI thread blocked), and whether clicking **reconnect** in a tab recovered the stream.
 
 ### Example profiles
 

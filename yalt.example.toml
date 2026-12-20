@@ -21,9 +21,14 @@ heartbeat_key    = ""                   # e.g. "~/.ssh/status_ed25519"
 # Optional local digest file written atomically by a nightly digest job ("" = hide Digest tab).
 digest_file = ""
 
+# Seconds of silence before a stream tab recycles its SSH session (default 300; 0 disables).
+# Individual [[tabs]] entries can override this with their own stale_secs.
+stale_secs = 300
+
 # Tabs to open: each runs one remote command over ssh.
 # mode = "stream" tails continuously (appends `-n 200` on first connect and `-n 20` on
-# reconnect unless append_lines_flag = false). mode = "every" re-runs every interval_secs.
+# reconnect unless append_lines_flag = false). mode = "every" re-runs every interval_secs
+# (and kills hung runs after timeout_secs, default interval_secs clamped to 30..=300).
 [[tabs]]
 title   = "System"
 command = "journalctl -f"

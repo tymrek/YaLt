@@ -8,21 +8,34 @@
 //! (falling back once to the legacy `~/.config/clusterwatch/config.toml` if the new path is
 //! missing). Tabs highlight on new activity and turn red when configured checks report problems.
 
+mod debug_log;
 mod version;
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_LINES: usize = 5000;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_STDERR_LINES: usize = 32;
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
+const MAX_QUEUE_MSGS: usize = MAX_LINES * 2;
+const MAX_DRAIN_PER_FRAME: usize = 500;
 const RECONNECT_BACKLOG: usize = 20;
 const RECONNECTED_MARKER: &str = "\u{1b}[90m--- reconnected ---\u{1b}[0m";
 const DIGEST_POLL_SECS: u64 = 60;
+const DEFAULT_STALE_SECS: u64 = 300;
+const QUIET_WARN_SECS: u64 = 30;
+const RECONNECT_BACKOFF_MIN_SECS: u64 = 2;
+const RECONNECT_BACKOFF_MAX_SECS: u64 = 30;
+const HEALTH_CMD_TIMEOUT_SECS: u64 = 30;
 
 fn default_tab_mode() -> String {
     "stream".into()
@@ -32,8 +45,26 @@ fn default_tab_interval() -> u64 {
     60
 }
 
+fn default_stale_secs() -> u64 {
+    DEFAULT_STALE_SECS
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 /// One tab definition in `yalt.toml` (`[[tabs]]`).
@@ -53,10 +84,19 @@ struct TabConfig {
     /// Append `-n <lines>` to stream commands (200 on initial connect, 20 on reconnect).
     #[serde(default = "default_true")]
     append_lines_flag: bool,
+    /// Optional per-tab override of `stale_secs` (`0` disables forced reconnect on silence).
+    #[serde(default)]
+    stale_secs: Option<u64>,
+    /// Optional command timeout in seconds when `mode = "every"` (defaults to `interval_secs.clamp(30, 300)`).
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 impl TabConfig {
     fn kind(&self) -> Result<Kind, String> {
+        if self.timeout_secs == Some(0) {
+            return Err(format!("tab {:?}: timeout_secs must be >= 1", self.title));
+        }
         match self.mode.as_str() {
             "stream" => Ok(Kind::Stream),
             "every" => {
@@ -71,6 +111,17 @@ impl TabConfig {
                 self.title, other
             )),
         }
+    }
+
+    fn effective_stale_secs(&self, global_stale_secs: u64) -> u64 {
+        self.stale_secs.unwrap_or(global_stale_secs)
+    }
+
+    fn every_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.timeout_secs
+                .unwrap_or_else(|| self.interval_secs.clamp(30, 300)),
+        )
     }
 
     fn remote_args(&self) -> Result<Vec<String>, String> {
@@ -91,6 +142,8 @@ fn default_tabs() -> Vec<TabConfig> {
             mode: "stream".into(),
             interval_secs: 60,
             append_lines_flag: true,
+            stale_secs: None,
+            timeout_secs: None,
         },
         TabConfig {
             title: "Auth".into(),
@@ -98,6 +151,8 @@ fn default_tabs() -> Vec<TabConfig> {
             mode: "stream".into(),
             interval_secs: 60,
             append_lines_flag: true,
+            stale_secs: None,
+            timeout_secs: None,
         },
         TabConfig {
             title: "Status".into(),
@@ -105,6 +160,8 @@ fn default_tabs() -> Vec<TabConfig> {
             mode: "every".into(),
             interval_secs: 60,
             append_lines_flag: true,
+            stale_secs: None,
+            timeout_secs: None,
         },
     ]
 }
@@ -130,6 +187,9 @@ struct Config {
     heartbeat_key: String,
     /// Optional local digest file ("" = hide the Digest tab).
     digest_file: String,
+    /// Silence timeout in seconds before a stream tab recycles its SSH session (default 300; 0 disables).
+    #[serde(default = "default_stale_secs")]
+    stale_secs: u64,
     /// Tabs to open over ssh (`[[tabs]]`); generic journalctl/uptime defaults when omitted.
     tabs: Vec<TabConfig>,
 }
@@ -145,6 +205,7 @@ impl Default for Config {
             heartbeat_remote: String::new(),
             heartbeat_key: String::new(),
             digest_file: String::new(),
+            stale_secs: DEFAULT_STALE_SECS,
             tabs: default_tabs(),
         }
     }
@@ -507,6 +568,89 @@ fn rsync_e_safe(p: &str) -> bool {
         .any(|ch| ch == '\'' || ch == '"' || ch == '\\' || ch.is_control())
 }
 
+struct TabQueueInner {
+    msgs: VecDeque<Msg>,
+    closed: bool,
+    dropped_lines: u64,
+}
+
+#[derive(Clone)]
+struct TabTx {
+    inner: Arc<Mutex<TabQueueInner>>,
+    cap: usize,
+}
+
+struct TabRx {
+    inner: Arc<Mutex<TabQueueInner>>,
+}
+
+impl Drop for TabRx {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.inner).closed = true;
+    }
+}
+
+fn tab_channel() -> (TabTx, TabRx) {
+    tab_channel_with_cap(MAX_QUEUE_MSGS)
+}
+
+fn tab_channel_with_cap(cap: usize) -> (TabTx, TabRx) {
+    let inner = Arc::new(Mutex::new(TabQueueInner {
+        msgs: VecDeque::new(),
+        closed: false,
+        dropped_lines: 0,
+    }));
+    (
+        TabTx {
+            inner: inner.clone(),
+            cap: cap.max(1),
+        },
+        TabRx { inner },
+    )
+}
+
+impl TabTx {
+    /// Non-blocking bounded enqueue: never blocks worker threads even if the UI window is
+    /// minimized, and never grows unboundedly in RAM. Drops the oldest queued `Msg::Line` if
+    /// full while preserving `Msg::Status`, `Msg::Replace`, and `Msg::ReplaceDigest`.
+    fn send(&self, msg: Msg) -> bool {
+        let mut q = lock_unpoisoned(&self.inner);
+        if q.closed {
+            return false;
+        }
+        if q.msgs.len() >= self.cap {
+            if let Some(pos) = q.msgs.iter().position(|m| matches!(m, Msg::Line(_))) {
+                q.msgs.remove(pos);
+                q.dropped_lines += 1;
+            } else if matches!(msg, Msg::Line(_)) {
+                q.dropped_lines += 1;
+                return true;
+            }
+        }
+        q.msgs.push_back(msg);
+        true
+    }
+
+    fn is_closed(&self) -> bool {
+        lock_unpoisoned(&self.inner).closed
+    }
+}
+
+impl TabRx {
+    fn try_recv(&self) -> Option<Msg> {
+        lock_unpoisoned(&self.inner).msgs.pop_front()
+    }
+
+    fn has_more(&self) -> bool {
+        !lock_unpoisoned(&self.inner).msgs.is_empty()
+    }
+
+    #[cfg(test)]
+    fn dropped_lines(&self) -> u64 {
+        lock_unpoisoned(&self.inner).dropped_lines
+    }
+}
+
 enum Msg {
     Line(String),
     Marker(String),
@@ -529,6 +673,7 @@ struct ReconnectState {
     buf: Vec<String>,
     best_match: usize,
     marker_emitted: bool,
+    emit_marker_if_empty: bool,
 }
 
 /// Deduplicates the overlapping `-n 20` backlog printed when an SSH stream reconnects.
@@ -567,6 +712,19 @@ impl ReconnectDeduper {
             buf: Vec::new(),
             best_match: 0,
             marker_emitted: false,
+            emit_marker_if_empty: true,
+        });
+    }
+
+    /// Start a staleness-triggered refresh reconnect: suppresses the `--- reconnected ---`
+    /// marker when zero new lines arrived so genuinely quiet tabs are never spammed.
+    fn start_quiet_reconnect(&mut self) {
+        self.reconnecting = Some(ReconnectState {
+            tail: self.recent.iter().cloned().collect(),
+            buf: Vec::new(),
+            best_match: 0,
+            marker_emitted: false,
+            emit_marker_if_empty: false,
         });
     }
 
@@ -631,7 +789,8 @@ impl ReconnectDeduper {
 
     fn emit_resolved(&mut self, st: ReconnectState) -> Vec<ReconnectEvent> {
         let mut out = Vec::new();
-        if !st.marker_emitted {
+        let has_new = st.buf.len() > st.best_match;
+        if !st.marker_emitted && (st.emit_marker_if_empty || has_new) {
             out.push(ReconnectEvent::Marker);
         }
         for l in st.buf.into_iter().skip(st.best_match) {
@@ -823,7 +982,9 @@ struct Tab {
     /// when `current_sig` changes (a new problem, count going up, or a new DEFCON <= 3 digest).
     seen_problems: String,
     status: String,
-    rx: mpsc::Receiver<Msg>,
+    rx: TabRx,
+    /// Manual reconnect signal for `Kind::Stream` tabs.
+    reconnect_req: Arc<AtomicBool>,
     filter: String,
     follow: bool,
     kind: Kind,
@@ -850,9 +1011,12 @@ struct App {
     sel: usize,
     health: Arc<Mutex<Health>>,
     children: Arc<Mutex<Vec<Child>>>,
+    stop_flag: Arc<AtomicBool>,
     digest_seen_path: PathBuf,
     dark: bool,
-    wg_msg: String,
+    wg_msg: Arc<Mutex<String>>,
+    #[cfg(not(windows))]
+    wg_starting: Arc<AtomicBool>,
     /// Kept alive for the whole run: on X11 the process itself serves the
     /// PRIMARY selection, so the handle must outlive the copy. Disabled on Windows
     /// (PRIMARY selection is X11-only; standard clipboard uses egui's built-in handler).
@@ -969,6 +1133,7 @@ fn start_wg() -> String {
     }
     match Command::new("systemctl")
         .args(["start", &cfg().wg_unit])
+        .stdin(Stdio::null())
         .output()
     {
         Ok(o) if o.status.success() => "WireGuard started".into(),
@@ -978,6 +1143,45 @@ fn start_wg() -> String {
         ),
         Err(e) => format!("WireGuard start failed: {e}"),
     }
+}
+
+/// Run WireGuard start (or startup check + start) off the UI thread so the UI never blocks
+/// on `ip` or `systemctl`/polkit.
+#[cfg(not(windows))]
+fn start_wg_async(
+    only_if_down: bool,
+    wg_msg: Arc<Mutex<String>>,
+    wg_starting: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    if cfg().wg_unit.is_empty() {
+        return;
+    }
+    if wg_starting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !only_if_down {
+        *lock_unpoisoned(&wg_msg) = "starting WireGuard…".into();
+        ctx.request_repaint();
+    }
+    thread::spawn(move || {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let should_start = !only_if_down || !wg_up();
+            if should_start {
+                if only_if_down {
+                    *lock_unpoisoned(&wg_msg) = "starting WireGuard…".into();
+                    ctx.request_repaint();
+                }
+                debug_log::log_event("wireguard", "start_begin", &cfg().wg_unit);
+                let msg = start_wg();
+                debug_log::log_event("wireguard", "start_done", &msg);
+                *lock_unpoisoned(&wg_msg) = msg;
+                ctx.request_repaint();
+            }
+        }));
+        wg_starting.store(false, Ordering::Release);
+        ctx.request_repaint();
+    });
 }
 
 /// Ordered candidate locations for Windows' built-in OpenSSH client (`ssh.exe`), followed by
@@ -1080,13 +1284,219 @@ fn ssh_cmd_with(remote: &[String], extra: &[&str]) -> Result<Command, String> {
     Ok(c)
 }
 
-fn send_events(events: Vec<ReconnectEvent>, tx: &mpsc::Sender<Msg>, ctx: &egui::Context) -> bool {
+/// Read one `\n`-terminated line into UTF-8 with lossy replacement (invalid UTF-8 never kills
+/// the reader thread) and a hard byte cap (`max_bytes`) so an unbounded line without newlines
+/// cannot OOM the process. Excess bytes up to `\n` are drained and discarded.
+fn read_line_lossy_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..pos];
+            let room = max_bytes.saturating_sub(buf.len());
+            if chunk.len() <= room {
+                buf.extend_from_slice(chunk);
+            } else {
+                buf.extend_from_slice(&chunk[..room]);
+                truncated = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let room = max_bytes.saturating_sub(buf.len());
+            if avail.len() <= room {
+                buf.extend_from_slice(avail);
+            } else {
+                buf.extend_from_slice(&avail[..room]);
+                truncated = true;
+            }
+            let len = avail.len();
+            reader.consume(len);
+        }
+    }
+    if !truncated && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let mut s = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        s.push_str(" [truncated]");
+    }
+    Ok(Some(s))
+}
+
+/// Continuously drain a child's stderr pipe in a background thread into a bounded ring buffer
+/// (`MAX_STDERR_LINES`) so the 64 KiB OS pipe buffer can never fill up and deadlock `ssh`.
+fn spawn_stderr_drain(
+    err: std::process::ChildStderr,
+) -> (Arc<Mutex<VecDeque<String>>>, thread::JoinHandle<()>) {
+    let buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+    let dst = buf.clone();
+    let handle = thread::spawn(move || {
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let mut reader = BufReader::new(err);
+            while let Ok(Some(line)) = read_line_lossy_bounded(&mut reader, MAX_STDERR_LINE_BYTES)
+            {
+                let mut q = lock_unpoisoned(&dst);
+                if q.len() >= MAX_STDERR_LINES {
+                    q.pop_front();
+                }
+                q.push_back(line);
+            }
+        }));
+    });
+    (buf, handle)
+}
+
+fn last_stderr_line(buf: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {
+    lock_unpoisoned(buf)
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+}
+
+fn take_tracked_child(children: &Arc<Mutex<Vec<Child>>>, pid: u32) -> Option<Child> {
+    let mut ch = lock_unpoisoned(children);
+    ch.iter().position(|c| c.id() == pid).map(|i| ch.remove(i))
+}
+
+fn kill_and_reap_child(children: &Arc<Mutex<Vec<Child>>>, pid: u32) -> Option<ExitStatus> {
+    let mut c = take_tracked_child(children, pid)?;
+    match c.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => {
+            let _ = c.kill();
+            c.wait().ok()
+        }
+    }
+}
+
+/// Wait briefly for a child whose stdout closed to exit cleanly; if it is still running after
+/// `grace`, kill and reap it so the worker can never block indefinitely.
+fn reap_or_kill_child(
+    children: &Arc<Mutex<Vec<Child>>>,
+    pid: u32,
+    grace: Duration,
+) -> Option<ExitStatus> {
+    let mut c = take_tracked_child(children, pid)?;
+    let deadline = Instant::now() + grace;
+    loop {
+        match c.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = c.kill();
+                return c.wait().ok();
+            }
+        }
+    }
+}
+
+struct TimedCmdResult {
+    status: ExitStatus,
+    stdout_lines: Vec<String>,
+    stderr_tail: Option<String>,
+}
+
+enum TimedCmdError {
+    Spawn(std::io::Error),
+    TimedOut,
+}
+
+/// Run a short-lived command with bounded stdout/stderr draining, child tracking, and a hard
+/// wall-clock timeout (kills and reaps on timeout or shutdown).
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    max_stdout_lines: usize,
+    children: &Arc<Mutex<Vec<Child>>>,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<TimedCmdResult, TimedCmdError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(TimedCmdError::Spawn)?;
+    let out = child.stdout.take().expect("stdout was piped");
+    let err = child.stderr.take().expect("stderr was piped");
+    let pid = child.id();
+    lock_unpoisoned(children).push(child);
+
+    let (stderr_buf, stderr_handle) = spawn_stderr_drain(err);
+    let (done_tx, done_rx) = mpsc::channel::<Vec<String>>();
+    let stdout_handle = thread::spawn(move || {
+        let mut lines = Vec::new();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut reader = BufReader::new(out);
+            while let Ok(Some(line)) = read_line_lossy_bounded(&mut reader, MAX_LINE_BYTES) {
+                if lines.len() < max_stdout_lines {
+                    lines.push(line);
+                }
+            }
+        }));
+        let _ = done_tx.send(lines);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let stdout_lines = loop {
+        if stop_flag.load(Ordering::Acquire) {
+            let _ = kill_and_reap_child(children, pid);
+            // Do not block joining reader threads: a grandchild (e.g. ProxyCommand) may still
+            // hold a pipe FD briefly after the child is killed.
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return Err(TimedCmdError::TimedOut);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let _ = kill_and_reap_child(children, pid);
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return Err(TimedCmdError::TimedOut);
+        }
+        match done_rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(lines) => break lines,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+        }
+    };
+
+    let status = reap_or_kill_child(children, pid, Duration::from_secs(2));
+    drop(stdout_handle);
+    let _ = stderr_handle.join();
+    let stderr_tail = last_stderr_line(&stderr_buf);
+    match status {
+        Some(status) => Ok(TimedCmdResult {
+            status,
+            stdout_lines,
+            stderr_tail,
+        }),
+        None => Err(TimedCmdError::TimedOut),
+    }
+}
+
+fn send_events(events: Vec<ReconnectEvent>, tx: &TabTx, ctx: &egui::Context) -> bool {
     for ev in events {
         let msg = match ev {
             ReconnectEvent::Marker => Msg::Marker(RECONNECTED_MARKER.to_string()),
             ReconnectEvent::Line(l) => Msg::Line(l),
         };
-        if tx.send(msg).is_err() {
+        if !tx.send(msg) {
             return false;
         }
         ctx.request_repaint();
@@ -1094,204 +1504,701 @@ fn send_events(events: Vec<ReconnectEvent>, tx: &mpsc::Sender<Msg>, ctx: &egui::
     true
 }
 
+#[derive(Clone, Debug)]
+struct StreamTuning {
+    quiet_warn: Duration,
+    stale_timeout: Option<Duration>,
+    backoff_min: Duration,
+    backoff_max: Duration,
+    healthy_reset: Duration,
+    backlog_settle: Duration,
+    empty_connect_confirm: Duration,
+    poll_tick: Duration,
+}
+
+impl StreamTuning {
+    fn for_stale_secs(stale_secs: u64) -> Self {
+        Self {
+            quiet_warn: Duration::from_secs(QUIET_WARN_SECS),
+            stale_timeout: (stale_secs > 0).then(|| Duration::from_secs(stale_secs)),
+            backoff_min: Duration::from_secs(RECONNECT_BACKOFF_MIN_SECS),
+            backoff_max: Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS),
+            healthy_reset: Duration::from_secs(30),
+            backlog_settle: Duration::from_millis(500),
+            empty_connect_confirm: Duration::from_secs(11),
+            poll_tick: Duration::from_millis(500),
+        }
+    }
+}
+
+enum ReaderMsg {
+    Line(String),
+    IoError(String),
+    Panicked(String),
+}
+
+enum DisconnectReason {
+    Manual,
+    Stale(u64),
+    ReaderError(String),
+    ReaderPanic(String),
+    Eof,
+}
+
+fn sleep_interruptible(
+    dur: Duration,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &TabTx,
+    reconnect_req: Option<&Arc<AtomicBool>>,
+) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+            return false;
+        }
+        if let Some(req) = reconnect_req {
+            if req.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(left.min(Duration::from_millis(100)));
+    }
+    !stop_flag.load(Ordering::Acquire) && !tx.is_closed()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_stream(
+    title: String,
     remote: Vec<String>,
     append_lines_flag: bool,
-    tx: mpsc::Sender<Msg>,
+    tuning: StreamTuning,
+    tx: TabTx,
     children: Arc<Mutex<Vec<Child>>>,
+    reconnect_req: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
-    thread::spawn(move || {
-        let mut first = true;
-        let mut deduper = ReconnectDeduper::new(RECONNECT_BACKLOG);
-        loop {
-            if !wg_up() {
-                let _ = tx.send(Msg::Status("waiting for WireGuard".into()));
-                ctx.request_repaint();
-                thread::sleep(Duration::from_secs(5));
-                continue;
-            }
-            let mut args = remote.clone();
-            if append_lines_flag {
-                args.extend([
-                    "-n".to_string(),
-                    if first { 200 } else { RECONNECT_BACKLOG }.to_string(),
-                ]);
-            }
-            let mut cmd = match ssh_cmd(&args) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(e));
-                    ctx.request_repaint();
-                    thread::sleep(Duration::from_secs(30));
-                    continue;
-                }
-            };
-            let child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let mut child = match child {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(format!("cannot run ssh: {e}")));
-                    ctx.request_repaint();
-                    thread::sleep(Duration::from_secs(30));
-                    continue;
-                }
-            };
-            let out = child.stdout.take().unwrap();
-            let mut err = child.stderr.take().unwrap();
-            let pid = child.id();
-            children.lock().unwrap().push(child);
-            let _ = tx.send(Msg::Status("live".into()));
-            ctx.request_repaint();
+    let cmd_builder = move |first: bool| {
+        let mut args = remote.clone();
+        if append_lines_flag {
+            args.extend([
+                "-n".to_string(),
+                if first { 200 } else { RECONNECT_BACKLOG }.to_string(),
+            ]);
+        }
+        ssh_cmd(&args)
+    };
+    spawn_stream_with(
+        title,
+        cmd_builder,
+        wg_up,
+        tuning,
+        tx,
+        children,
+        reconnect_req,
+        stop_flag,
+        ctx,
+    );
+}
 
-            if !first {
-                deduper.start_reconnect();
+#[allow(clippy::too_many_arguments)]
+fn spawn_stream_with<F, W>(
+    title: String,
+    cmd_builder: F,
+    wg_check: W,
+    tuning: StreamTuning,
+    tx: TabTx,
+    children: Arc<Mutex<Vec<Child>>>,
+    reconnect_req: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) where
+    F: Fn(bool) -> Result<Command, String> + Send + 'static,
+    W: Fn() -> bool + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut supervisor_backoff = tuning.backoff_min;
+        loop {
+            if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+                return;
             }
-            let (ltx, lrx) = mpsc::channel::<String>();
-            thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if ltx.send(line).is_err() {
-                        break;
+            let active_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                run_stream_loop(
+                    &title,
+                    &cmd_builder,
+                    &wg_check,
+                    &tuning,
+                    &tx,
+                    &children,
+                    &reconnect_req,
+                    &stop_flag,
+                    &ctx,
+                    &active_pid,
+                );
+            }));
+            if let Some(pid) = lock_unpoisoned(&active_pid).take() {
+                let _ = kill_and_reap_child(&children, pid);
+            }
+            match res {
+                Ok(()) => return,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    let delay = supervisor_backoff;
+                    supervisor_backoff = (supervisor_backoff * 2).min(tuning.backoff_max);
+                    debug_log::log_event(
+                        &title,
+                        "worker_panic",
+                        &format!("panic={msg} retry_secs={}", delay.as_secs()),
+                    );
+                    let _ = tx.send(Msg::Status(format!(
+                        "stream worker error ({msg}); restarting in {} s",
+                        delay.as_secs()
+                    )));
+                    ctx.request_repaint();
+                    if !sleep_interruptible(delay, &stop_flag, &tx, Some(&reconnect_req)) {
+                        return;
                     }
                 }
-            });
+            }
+        }
+    });
+}
 
-            let started = std::time::Instant::now();
-            let mut saw_line = false;
-            loop {
-                let timeout = if deduper.is_reconnecting() {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(5)
-                };
-                match lrx.recv_timeout(timeout) {
-                    Ok(line) => {
-                        saw_line = true;
-                        let events = deduper.push(line);
-                        if !send_events(events, &tx, &ctx) {
+#[allow(clippy::too_many_arguments)]
+fn run_stream_loop<F, W>(
+    title: &str,
+    cmd_builder: &F,
+    wg_check: &W,
+    tuning: &StreamTuning,
+    tx: &TabTx,
+    children: &Arc<Mutex<Vec<Child>>>,
+    reconnect_req: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
+    ctx: &egui::Context,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+) where
+    F: Fn(bool) -> Result<Command, String>,
+    W: Fn() -> bool,
+{
+    let mut first = true;
+    let mut next_reconnect_quiet = false;
+    let mut attempt: u64 = 0;
+    let mut backoff = tuning.backoff_min;
+    let mut deduper = ReconnectDeduper::new(RECONNECT_BACKLOG);
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+            return;
+        }
+        if !wg_check() {
+            debug_log::log_event(title, "waiting_wg", "");
+            let _ = tx.send(Msg::Status("waiting for WireGuard".into()));
+            ctx.request_repaint();
+            if !sleep_interruptible(Duration::from_secs(5), stop_flag, tx, Some(reconnect_req)) {
+                return;
+            }
+            continue;
+        }
+
+        let mut cmd = match cmd_builder(first) {
+            Ok(c) => c,
+            Err(e) => {
+                debug_log::log_event(title, "cmd_error", &e);
+                let _ = tx.send(Msg::Status(e));
+                ctx.request_repaint();
+                let delay = backoff;
+                backoff = (backoff * 2).min(tuning.backoff_max);
+                if !sleep_interruptible(delay, stop_flag, tx, Some(reconnect_req)) {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                debug_log::log_event(title, "spawn_error", &e.to_string());
+                let delay = backoff;
+                backoff = (backoff * 2).min(tuning.backoff_max);
+                let _ = tx.send(Msg::Status(format!(
+                    "cannot run ssh: {e}; reconnecting in {} s",
+                    delay.as_secs()
+                )));
+                ctx.request_repaint();
+                if !sleep_interruptible(delay, stop_flag, tx, Some(reconnect_req)) {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        attempt += 1;
+        let out = child.stdout.take().expect("stdout was piped");
+        let err = child.stderr.take().expect("stderr was piped");
+        let pid = child.id();
+        lock_unpoisoned(children).push(child);
+        *lock_unpoisoned(active_pid) = Some(pid);
+
+        debug_log::log_event(
+            title,
+            "spawn",
+            &format!("pid={pid} attempt={attempt} first={first}"),
+        );
+        let _ = tx.send(Msg::Status(if first {
+            "connecting…".into()
+        } else {
+            "reconnecting…".into()
+        }));
+        ctx.request_repaint();
+
+        // Drain stderr concurrently into a bounded ring buffer so the 64 KiB pipe can never deadlock.
+        let (stderr_buf, stderr_handle) = spawn_stderr_drain(err);
+
+        if !first {
+            if next_reconnect_quiet {
+                deduper.start_quiet_reconnect();
+            } else {
+                deduper.start_reconnect();
+            }
+        }
+        next_reconnect_quiet = false;
+
+        let (ltx, lrx) = mpsc::channel::<ReaderMsg>();
+        let stdout_handle = thread::spawn(move || {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let mut reader = BufReader::new(out);
+                loop {
+                    match read_line_lossy_bounded(&mut reader, MAX_LINE_BYTES) {
+                        Ok(Some(line)) => {
+                            if ltx.send(ReaderMsg::Line(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = ltx.send(ReaderMsg::IoError(e.to_string()));
+                            break;
+                        }
+                    }
+                }
+            }));
+            if let Err(payload) = res {
+                let _ = ltx.send(ReaderMsg::Panicked(panic_payload_message(
+                    payload.as_ref(),
+                )));
+            }
+        });
+
+        let started = Instant::now();
+        let mut last_activity = started;
+        let mut saw_line = false;
+        let mut announced_live = false;
+        let mut last_quiet_shown: Option<u64> = None;
+
+        let disconnect_reason = loop {
+            if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+                let _ = kill_and_reap_child(children, pid);
+                *lock_unpoisoned(active_pid) = None;
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return;
+            }
+            if reconnect_req.swap(false, Ordering::AcqRel) {
+                debug_log::log_event(title, "manual_reconnect", &format!("pid={pid}"));
+                let _ = tx.send(Msg::Status("reconnecting…".into()));
+                ctx.request_repaint();
+                break DisconnectReason::Manual;
+            }
+
+            let step = if deduper.is_reconnecting() {
+                tuning.poll_tick.min(tuning.backlog_settle).min(Duration::from_millis(200))
+            } else {
+                tuning.poll_tick.min(Duration::from_millis(500))
+            };
+
+            match lrx.recv_timeout(step) {
+                Ok(ReaderMsg::Line(line)) => {
+                    last_activity = Instant::now();
+                    if !saw_line {
+                        debug_log::log_event(title, "first_line", &format!("pid={pid}"));
+                    }
+                    saw_line = true;
+                    if !announced_live || last_quiet_shown.is_some() {
+                        announced_live = true;
+                        last_quiet_shown = None;
+                        let _ = tx.send(Msg::Status("live".into()));
+                        ctx.request_repaint();
+                    }
+                    let events = deduper.push(line);
+                    if !send_events(events, tx, ctx) {
+                        let _ = kill_and_reap_child(children, pid);
+                        *lock_unpoisoned(active_pid) = None;
+                        drop(stdout_handle);
+                        drop(stderr_handle);
+                        return;
+                    }
+                }
+                Ok(ReaderMsg::IoError(err_msg)) => {
+                    if deduper.is_reconnecting() {
+                        if saw_line {
+                            let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                        } else {
+                            deduper.abort_reconnect();
+                        }
+                    }
+                    break DisconnectReason::ReaderError(err_msg);
+                }
+                Ok(ReaderMsg::Panicked(panic_msg)) => {
+                    if deduper.is_reconnecting() {
+                        if saw_line {
+                            let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                        } else {
+                            deduper.abort_reconnect();
+                        }
+                    }
+                    break DisconnectReason::ReaderPanic(panic_msg);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if deduper.is_reconnecting()
+                        && ((saw_line && last_activity.elapsed() >= tuning.backlog_settle)
+                            || (!saw_line && started.elapsed() >= tuning.empty_connect_confirm))
+                    {
+                        let events = deduper.finish_backlog();
+                        if !send_events(events, tx, ctx) {
+                            let _ = kill_and_reap_child(children, pid);
+                            *lock_unpoisoned(active_pid) = None;
+                            drop(stdout_handle);
+                            drop(stderr_handle);
                             return;
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Settle buffered reconnect overlap on idle, or confirm an empty-backlog
-                        // reconnect once past ssh's ConnectTimeout (10 s).
-                        if deduper.is_reconnecting()
-                            && (saw_line || started.elapsed() >= Duration::from_secs(11))
-                        {
+                    if !announced_live && started.elapsed() >= tuning.empty_connect_confirm {
+                        announced_live = true;
+                        debug_log::log_event(title, "live_quiet", &format!("pid={pid}"));
+                        let _ = tx.send(Msg::Status("live".into()));
+                        ctx.request_repaint();
+                    }
+                    let silent = last_activity.elapsed();
+                    if let Some(limit) = tuning.stale_timeout {
+                        if silent >= limit {
+                            if deduper.is_reconnecting() {
+                                if saw_line {
+                                    let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                                } else {
+                                    deduper.abort_reconnect();
+                                }
+                            }
+                            let silent_secs = silent.as_secs();
+                            debug_log::log_event(
+                                title,
+                                "stale_timeout",
+                                &format!("pid={pid} silent_secs={silent_secs}"),
+                            );
+                            let _ = tx.send(Msg::Status(format!(
+                                "no data for {silent_secs} s; reconnecting…"
+                            )));
+                            ctx.request_repaint();
+                            break DisconnectReason::Stale(silent_secs);
+                        }
+                    }
+                    if announced_live && silent >= tuning.quiet_warn {
+                        let silent_secs = silent.as_secs();
+                        if last_quiet_shown != Some(silent_secs) {
+                            if last_quiet_shown.is_none() {
+                                debug_log::log_event(
+                                    title,
+                                    "quiet",
+                                    &format!("pid={pid} silent_secs={silent_secs}"),
+                                );
+                            }
+                            last_quiet_shown = Some(silent_secs);
+                            let _ =
+                                tx.send(Msg::Status(format!("live · no data for {silent_secs} s")));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if deduper.is_reconnecting() {
+                        if saw_line {
                             let events = deduper.finish_backlog();
-                            if !send_events(events, &tx, &ctx) {
+                            if !send_events(events, tx, ctx) {
+                                let _ = kill_and_reap_child(children, pid);
+                                *lock_unpoisoned(active_pid) = None;
+                                drop(stdout_handle);
+                                drop(stderr_handle);
                                 return;
                             }
+                        } else {
+                            deduper.abort_reconnect();
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        if deduper.is_reconnecting() {
-                            if saw_line {
-                                let events = deduper.finish_backlog();
-                                if !send_events(events, &tx, &ctx) {
+                    break DisconnectReason::Eof;
+                }
+            }
+        };
+
+        let exit_status = match disconnect_reason {
+            DisconnectReason::Eof => reap_or_kill_child(children, pid, Duration::from_secs(1)),
+            _ => kill_and_reap_child(children, pid),
+        };
+        *lock_unpoisoned(active_pid) = None;
+        // On clean EOF, wait briefly for stderr to flush; on forced kill/stall/manual reconnect,
+        // detach reader handles so a stubborn grandchild (e.g. ssh ProxyCommand) holding a pipe
+        // FD can never block recovery.
+        drop(stdout_handle);
+        if matches!(disconnect_reason, DisconnectReason::Eof) {
+            let wait_err = Instant::now() + Duration::from_millis(200);
+            while !stderr_handle.is_finished() && Instant::now() < wait_err {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop(stderr_handle);
+        let stderr_reason = last_stderr_line(&stderr_buf);
+
+        if saw_line || started.elapsed() >= tuning.empty_connect_confirm {
+            first = false;
+        }
+
+        let delay = match &disconnect_reason {
+            DisconnectReason::Manual => {
+                backoff = tuning.backoff_min;
+                Duration::ZERO
+            }
+            DisconnectReason::Stale(_) => {
+                next_reconnect_quiet = true;
+                backoff = tuning.backoff_min;
+                tuning.backoff_min
+            }
+            DisconnectReason::Eof
+            | DisconnectReason::ReaderError(_)
+            | DisconnectReason::ReaderPanic(_) => {
+                if saw_line && started.elapsed() >= tuning.healthy_reset {
+                    backoff = tuning.backoff_min;
+                }
+                let d = backoff;
+                backoff = (backoff * 2).min(tuning.backoff_max);
+                d
+            }
+        };
+
+        let delay_secs = delay.as_secs();
+        let status_msg = match &disconnect_reason {
+            DisconnectReason::Manual => "reconnecting…".to_string(),
+            DisconnectReason::Stale(s) => {
+                format!("no data for {s} s; reconnecting in {delay_secs} s")
+            }
+            DisconnectReason::ReaderPanic(m) => {
+                debug_log::log_event(
+                    title,
+                    "reader_panic",
+                    &format!("pid={pid} msg={m} retry_secs={delay_secs}"),
+                );
+                format!("reader failed ({m}); reconnecting in {delay_secs} s")
+            }
+            DisconnectReason::ReaderError(m) => {
+                debug_log::log_event(
+                    title,
+                    "reader_error",
+                    &format!("pid={pid} msg={m} retry_secs={delay_secs}"),
+                );
+                format!("read error ({m}); reconnecting in {delay_secs} s")
+            }
+            DisconnectReason::Eof => {
+                let reason = stderr_reason
+                    .as_deref()
+                    .unwrap_or("connection closed");
+                let hint = if reason.contains("Permission denied") {
+                    if cfg!(windows) {
+                        " (ssh key missing or not loaded? check ssh_args / ssh-add)"
+                    } else {
+                        " (ssh key not loaded? run ssh-add)"
+                    }
+                } else {
+                    ""
+                };
+                debug_log::log_event(
+                    title,
+                    "disconnected",
+                    &format!(
+                        "pid={pid} exit={:?} reason={reason} retry_secs={delay_secs}",
+                        exit_status.and_then(|s| s.code())
+                    ),
+                );
+                format!("disconnected: {reason}{hint}; reconnecting in {delay_secs} s")
+            }
+        };
+
+        let _ = tx.send(Msg::Status(status_msg));
+        ctx.request_repaint();
+
+        if !delay.is_zero() && !sleep_interruptible(delay, stop_flag, tx, Some(reconnect_req)) {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_every(
+    title: String,
+    remote: Vec<String>,
+    secs: u64,
+    timeout: Duration,
+    tx: TabTx,
+    children: Arc<Mutex<Vec<Child>>>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    spawn_every_with(
+        title,
+        move || ssh_cmd(&remote),
+        wg_up,
+        Duration::from_secs(secs),
+        timeout,
+        tx,
+        children,
+        stop_flag,
+        ctx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_every_with<F, W>(
+    title: String,
+    cmd_builder: F,
+    wg_check: W,
+    interval: Duration,
+    timeout: Duration,
+    tx: TabTx,
+    children: Arc<Mutex<Vec<Child>>>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) where
+    F: Fn() -> Result<Command, String> + Send + 'static,
+    W: Fn() -> bool + Send + 'static,
+{
+    thread::spawn(move || loop {
+        if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+            return;
+        }
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if !wg_check() {
+                debug_log::log_event(&title, "waiting_wg", "");
+                let _ = tx.send(Msg::Status("waiting for WireGuard".into()));
+            } else {
+                let _ = tx.send(Msg::Status("running…".into()));
+                ctx.request_repaint();
+                match cmd_builder() {
+                    Ok(cmd) => {
+                        match run_command_with_timeout(
+                            cmd,
+                            timeout,
+                            MAX_LINES,
+                            &children,
+                            &stop_flag,
+                        ) {
+                            Ok(o) if o.status.success() => {
+                                debug_log::log_event(
+                                    &title,
+                                    "every_ok",
+                                    &format!("lines={}", o.stdout_lines.len()),
+                                );
+                                let _ = tx.send(Msg::Replace(o.stdout_lines));
+                                let _ = tx.send(Msg::Status(format!(
+                                    "updated, refreshes every {} s",
+                                    interval.as_secs()
+                                )));
+                            }
+                            Ok(o) => {
+                                let detail = o.stderr_tail.as_deref().unwrap_or("?");
+                                debug_log::log_event(
+                                    &title,
+                                    "every_fail",
+                                    &format!("exit={:?} reason={detail}", o.status.code()),
+                                );
+                                let _ = tx.send(Msg::Status(format!("failed: {detail}")));
+                            }
+                            Err(TimedCmdError::TimedOut) => {
+                                if stop_flag.load(Ordering::Acquire) {
                                     return;
                                 }
-                            } else {
-                                deduper.abort_reconnect();
+                                debug_log::log_event(
+                                    &title,
+                                    "every_timeout",
+                                    &format!("timeout_secs={}", timeout.as_secs()),
+                                );
+                                let _ = tx.send(Msg::Status(format!(
+                                    "timed out after {} s; retrying in {} s",
+                                    timeout.as_secs(),
+                                    interval.as_secs()
+                                )));
+                            }
+                            Err(TimedCmdError::Spawn(e)) => {
+                                debug_log::log_event(&title, "every_spawn_error", &e.to_string());
+                                let _ = tx.send(Msg::Status(format!("cannot run ssh: {e}")));
                             }
                         }
-                        break;
-                    }
-                }
-            }
-
-            let mut e = String::new();
-            let _ = err.read_to_string(&mut e);
-            {
-                let mut ch = children.lock().unwrap();
-                if let Some(i) = ch.iter().position(|c| c.id() == pid) {
-                    let mut c = ch.remove(i);
-                    let _ = c.wait();
-                }
-            }
-            let reason = e.lines().last().unwrap_or("connection closed").to_string();
-            let hint = if reason.contains("Permission denied") {
-                if cfg!(windows) {
-                    " (ssh key missing or not loaded? check ssh_args / ssh-add)"
-                } else {
-                    " (ssh key not loaded? run ssh-add)"
-                }
-            } else {
-                ""
-            };
-            let _ = tx.send(Msg::Status(format!(
-                "disconnected: {reason}{hint}; retrying in 10 s"
-            )));
-            ctx.request_repaint();
-            if saw_line || started.elapsed() >= Duration::from_secs(11) {
-                first = false;
-            }
-            thread::sleep(Duration::from_secs(10));
-        }
-    });
-}
-
-fn spawn_every(remote: Vec<String>, secs: u64, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
-    thread::spawn(move || loop {
-        if !wg_up() {
-            let _ = tx.send(Msg::Status("waiting for WireGuard".into()));
-        } else {
-            let _ = tx.send(Msg::Status("running…".into()));
-            ctx.request_repaint();
-            match ssh_cmd(&remote) {
-                Ok(mut cmd) => match cmd.stdin(Stdio::null()).output() {
-                    Ok(o) if o.status.success() => {
-                        let lines = String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(String::from)
-                            .collect();
-                        let _ = tx.send(Msg::Replace(lines));
-                        let _ = tx.send(Msg::Status(format!("updated, refreshes every {secs} s")));
-                    }
-                    Ok(o) => {
-                        let e = String::from_utf8_lossy(&o.stderr);
-                        let _ = tx.send(Msg::Status(format!(
-                            "failed: {}",
-                            e.lines().last().unwrap_or("?")
-                        )));
                     }
                     Err(e) => {
-                        let _ = tx.send(Msg::Status(format!("cannot run ssh: {e}")));
+                        debug_log::log_event(&title, "every_cmd_error", &e);
+                        let _ = tx.send(Msg::Status(e));
                     }
-                },
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(e));
                 }
             }
+            ctx.request_repaint();
+        }));
+        if let Err(payload) = res {
+            let msg = panic_payload_message(payload.as_ref());
+            debug_log::log_event(&title, "worker_panic", &msg);
+            let _ = tx.send(Msg::Status(format!(
+                "worker error ({msg}); retrying in {} s",
+                interval.as_secs()
+            )));
+            ctx.request_repaint();
         }
-        ctx.request_repaint();
-        thread::sleep(Duration::from_secs(secs));
+        if !sleep_interruptible(interval, &stop_flag, &tx, None) {
+            return;
+        }
     });
 }
 
-fn spawn_digest(path: PathBuf, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
+fn spawn_digest(
+    path: PathBuf,
+    tx: TabTx,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
     thread::spawn(move || {
         let mut watcher = DigestWatcher::new(path.clone());
         let mut shown_any = false;
         loop {
-            match watcher.poll() {
+            if stop_flag.load(Ordering::Acquire) || tx.is_closed() {
+                return;
+            }
+            let res = catch_unwind(AssertUnwindSafe(|| match watcher.poll() {
                 DigestPoll::Updated(d) => {
                     shown_any = true;
+                    debug_log::log_event(
+                        "Digest",
+                        "digest_updated",
+                        &format!("date={} defcon={}", d.date, d.defcon),
+                    );
                     let status = format!(
                         "{} · DEFCON {} · polled every {} s",
                         d.date, d.defcon, DIGEST_POLL_SECS
                     );
-                    if tx
-                        .send(Msg::ReplaceDigest {
-                            lines: d.lines,
-                            alert_sig: d.alert_sig,
-                        })
-                        .is_err()
-                    {
+                    if !tx.send(Msg::ReplaceDigest {
+                        lines: d.lines,
+                        alert_sig: d.alert_sig,
+                    }) {
                         return;
                     }
                     let _ = tx.send(Msg::Status(status));
@@ -1310,80 +2217,134 @@ fn spawn_digest(path: PathBuf, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
                     ctx.request_repaint();
                 }
                 DigestPoll::Incomplete => {
+                    debug_log::log_event("Digest", "digest_incomplete", "");
                     let _ = tx.send(Msg::Status(
                         "digest file incomplete (waiting for complete write)".into(),
                     ));
                     ctx.request_repaint();
                 }
                 DigestPoll::Error(e) => {
+                    debug_log::log_event("Digest", "digest_error", &e);
                     let _ = tx.send(Msg::Status(e));
                     ctx.request_repaint();
                 }
                 DigestPoll::Unchanged => {}
+            }));
+            if let Err(payload) = res {
+                let msg = panic_payload_message(payload.as_ref());
+                debug_log::log_event("Digest", "worker_panic", &msg);
+                let _ = tx.send(Msg::Status(format!("digest worker error: {msg}")));
+                ctx.request_repaint();
             }
-            thread::sleep(Duration::from_secs(DIGEST_POLL_SECS));
+            if !sleep_interruptible(Duration::from_secs(DIGEST_POLL_SECS), &stop_flag, &tx, None) {
+                return;
+            }
         }
     });
 }
 
-fn spawn_health(h: Arc<Mutex<Health>>, ctx: egui::Context) {
+fn spawn_health(
+    h: Arc<Mutex<Health>>,
+    children: Arc<Mutex<Vec<Child>>>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
     thread::spawn(move || loop {
-        let up = wg_up();
-        let mut new = Health {
-            wg_up: up,
-            ..Default::default()
-        };
-        #[cfg(windows)]
-        {
-            // logmon's spool account uses forced `rrsync -ro` (phases/08-defcon.sh), which only
-            // speaks the rsync protocol; native Windows has no rsync and customer installs connect
-            // only as the restricted viewer user. Report a clear status line instead of shelling out.
-            if !cfg().heartbeat_remote.is_empty() {
-                new.note = "heartbeat unavailable on Windows (requires rsync)".into();
-            }
+        if stop_flag.load(Ordering::Acquire) {
+            return;
         }
-        #[cfg(not(windows))]
-        {
-            if cfg().heartbeat_remote.is_empty() {
-                new.note = "no heartbeat_remote configured".into();
-            } else if up {
-                let dst = std::env::temp_dir().join(format!("yalt-hb-{}", std::process::id()));
-                let key = &cfg().heartbeat_key;
-                let ok = Command::new("rsync")
-                    .args(["--timeout=20", "-e", &format!("ssh -i {} -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10", sh_quote(key)), &cfg().heartbeat_remote])
-                    .arg(&dst)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if ok {
-                    if let Ok(t) = std::fs::read_to_string(&dst) {
-                        for l in t.lines() {
-                            match l.split_once('=') {
-                                Some(("level", v)) => new.level = v.trim().parse().ok(),
-                                Some(("defcon", v)) => new.defcon = v.trim().into(),
-                                Some(("disk_pct", v)) => new.disk = format!("{}%", v.trim()),
-                                Some(("ts", v)) => {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0);
-                                    new.hb_age =
-                                        v.trim().parse::<u64>().ok().map(|t| now.saturating_sub(t));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                } else {
-                    new.note = "heartbeat unreachable".into();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let up = wg_up();
+            let mut new = Health {
+                wg_up: up,
+                ..Default::default()
+            };
+            #[cfg(windows)]
+            {
+                let _ = &children;
+                // logmon's spool account uses forced `rrsync -ro` (phases/08-defcon.sh), which only
+                // speaks the rsync protocol; native Windows has no rsync and customer installs connect
+                // only as the restricted viewer user. Report a clear status line instead of shelling out.
+                if !cfg().heartbeat_remote.is_empty() {
+                    new.note = "heartbeat unavailable on Windows (requires rsync)".into();
                 }
             }
+            #[cfg(not(windows))]
+            {
+                if cfg().heartbeat_remote.is_empty() {
+                    new.note = "no heartbeat_remote configured".into();
+                } else if up {
+                    let dst = std::env::temp_dir().join(format!("yalt-hb-{}", std::process::id()));
+                    let key = &cfg().heartbeat_key;
+                    let ssh_e = format!(
+                        "ssh -i {} -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3",
+                        sh_quote(key)
+                    );
+                    let mut cmd = Command::new("rsync");
+                    cmd.args(["--timeout=20", "-e", &ssh_e, &cfg().heartbeat_remote])
+                        .arg(&dst);
+                    match run_command_with_timeout(
+                        cmd,
+                        Duration::from_secs(HEALTH_CMD_TIMEOUT_SECS),
+                        64,
+                        &children,
+                        &stop_flag,
+                    ) {
+                        Ok(o) if o.status.success() => {
+                            if let Ok(t) = std::fs::read_to_string(&dst) {
+                                for l in t.lines() {
+                                    match l.split_once('=') {
+                                        Some(("level", v)) => new.level = v.trim().parse().ok(),
+                                        Some(("defcon", v)) => new.defcon = v.trim().into(),
+                                        Some(("disk_pct", v)) => {
+                                            new.disk = format!("{}%", v.trim())
+                                        }
+                                        Some(("ts", v)) => {
+                                            let now = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_secs())
+                                                .unwrap_or(0);
+                                            new.hb_age = v
+                                                .trim()
+                                                .parse::<u64>()
+                                                .ok()
+                                                .map(|t| now.saturating_sub(t));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            debug_log::log_event("health", "heartbeat_unreachable", "");
+                            new.note = "heartbeat unreachable".into();
+                        }
+                        Err(TimedCmdError::TimedOut) => {
+                            debug_log::log_event("health", "heartbeat_timeout", "");
+                            new.note = "heartbeat timed out".into();
+                        }
+                        Err(TimedCmdError::Spawn(e)) => {
+                            debug_log::log_event("health", "heartbeat_spawn_error", &e.to_string());
+                            new.note = "heartbeat unreachable".into();
+                        }
+                    }
+                }
+            }
+            *lock_unpoisoned(&h) = new;
+            ctx.request_repaint();
+        }));
+        if let Err(payload) = res {
+            let msg = panic_payload_message(payload.as_ref());
+            debug_log::log_event("health", "worker_panic", &msg);
         }
-        *h.lock().unwrap() = new;
-        ctx.request_repaint();
-        thread::sleep(Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(left.min(Duration::from_millis(200)));
+        }
     });
 }
 
@@ -1627,32 +2588,86 @@ fn problem_signature(lines: &[String]) -> String {
         .join("\n")
 }
 
+fn status_color(status: &str) -> Option<Color32> {
+    if status.starts_with("disconnected")
+        || status.starts_with("failed")
+        || status.starts_with("timed out")
+        || status.starts_with("cannot ")
+        || status.starts_with("reader failed")
+        || status.starts_with("read error")
+        || status.starts_with("stream worker error")
+        || status.starts_with("worker error")
+    {
+        Some(Color32::from_rgb(255, 110, 110))
+    } else if status.contains("no data for ")
+        || status.starts_with("reconnecting")
+        || status.starts_with("waiting for ")
+    {
+        Some(Color32::from_rgb(240, 200, 80))
+    } else {
+        None
+    }
+}
+
+fn status_is_degraded(status: &str) -> bool {
+    status.starts_with("disconnected")
+        || status.starts_with("failed")
+        || status.starts_with("timed out")
+        || status.starts_with("cannot ")
+        || status.starts_with("reader failed")
+        || status.starts_with("read error")
+        || status.starts_with("stream worker error")
+        || status.starts_with("worker error")
+        || status.starts_with("reconnecting")
+        || status.contains("reconnecting")
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = cc.egui_ctx.clone();
         ctx.set_theme(egui::Theme::Dark);
         let children = Arc::new(Mutex::new(Vec::new()));
         let health = Arc::new(Mutex::new(Health::default()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wg_msg = Arc::new(Mutex::new(String::new()));
         #[cfg(not(windows))]
-        let wg_msg = if !wg_up() { start_wg() } else { String::new() };
-        #[cfg(windows)]
-        let wg_msg = String::new();
+        let wg_starting = Arc::new(AtomicBool::new(false));
+        #[cfg(not(windows))]
+        start_wg_async(true, wg_msg.clone(), wg_starting.clone(), ctx.clone());
         let mut tabs: Vec<Tab> = cfg()
             .tabs
             .iter()
             .map(|tc| {
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = tab_channel();
                 let kind = tc.kind().expect("validated in load_config");
                 let remote = tc.remote_args().expect("validated in load_config");
+                let reconnect_req = Arc::new(AtomicBool::new(false));
                 match kind {
-                    Kind::Stream => spawn_stream(
+                    Kind::Stream => {
+                        let tuning =
+                            StreamTuning::for_stale_secs(tc.effective_stale_secs(cfg().stale_secs));
+                        spawn_stream(
+                            tc.title.clone(),
+                            remote,
+                            tc.append_lines_flag,
+                            tuning,
+                            tx,
+                            children.clone(),
+                            reconnect_req.clone(),
+                            stop_flag.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                    Kind::Every(s) => spawn_every(
+                        tc.title.clone(),
                         remote,
-                        tc.append_lines_flag,
+                        s,
+                        tc.every_timeout(),
                         tx,
                         children.clone(),
+                        stop_flag.clone(),
                         ctx.clone(),
                     ),
-                    Kind::Every(s) => spawn_every(remote, s, tx, ctx.clone()),
                     Kind::File => unreachable!("configured tabs only hold Stream and Every"),
                 }
                 Tab {
@@ -1667,6 +2682,7 @@ impl App {
                     seen_problems: String::new(),
                     status: "starting".into(),
                     rx,
+                    reconnect_req,
                     filter: String::new(),
                     follow: true,
                     kind,
@@ -1679,8 +2695,13 @@ impl App {
             .collect();
         let digest_seen_path = default_digest_seen_path();
         if !cfg().digest_file.is_empty() {
-            let (tx, rx) = mpsc::channel();
-            spawn_digest(PathBuf::from(&cfg().digest_file), tx, ctx.clone());
+            let (tx, rx) = tab_channel();
+            spawn_digest(
+                PathBuf::from(&cfg().digest_file),
+                tx,
+                stop_flag.clone(),
+                ctx.clone(),
+            );
             let legacy_seen = legacy_digest_seen_path();
             let (seen_opt, used_legacy) =
                 load_digest_seen_with_fallback(&digest_seen_path, &legacy_seen);
@@ -1704,6 +2725,7 @@ impl App {
                 seen_problems: initial_seen,
                 status: "loading".into(),
                 rx,
+                reconnect_req: Arc::new(AtomicBool::new(false)),
                 filter: String::new(),
                 follow: false,
                 kind: Kind::File,
@@ -1713,7 +2735,7 @@ impl App {
                 jump: None,
             });
         }
-        spawn_health(health.clone(), ctx);
+        spawn_health(health.clone(), children.clone(), stop_flag.clone(), ctx);
         let max_tab = tabs.len().saturating_sub(1);
         let sel = std::env::args()
             .skip_while(|a| a != "--tab")
@@ -1726,9 +2748,12 @@ impl App {
             sel,
             health,
             children,
+            stop_flag,
             digest_seen_path,
             dark: true,
             wg_msg,
+            #[cfg(not(windows))]
+            wg_starting,
             #[cfg(target_os = "linux")]
             primary: arboard::Clipboard::new().ok(),
             copy_note: String::new(),
@@ -1794,9 +2819,15 @@ impl App {
         self.copy_note = format_copy_note(text, what, primary_status);
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, ctx: &egui::Context) {
+        let mut more_pending = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            while let Ok(m) = t.rx.try_recv() {
+            let mut count = 0;
+            while count < MAX_DRAIN_PER_FRAME {
+                let Some(m) = t.rx.try_recv() else {
+                    break;
+                };
+                count += 1;
                 match m {
                     Msg::Line(l) => {
                         t.lines.push_back((t.next_seq, l));
@@ -1831,6 +2862,12 @@ impl App {
                     Msg::Status(s) => t.status = s,
                 }
             }
+            if t.rx.has_more() {
+                more_pending = true;
+            }
+        }
+        if more_pending {
+            ctx.request_repaint();
         }
     }
 }
@@ -1907,7 +2944,7 @@ fn format_copy_note(text: &str, what: &str, primary_status: Option<bool>) -> Str
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain();
+        self.drain(&ctx);
         // Fetch last frame's in-line text selection for PRIMARY on Linux/X11.
         #[cfg(target_os = "linux")]
         let auto = {
@@ -1931,11 +2968,15 @@ impl eframe::App for App {
                 for i in 0..self.tabs.len() {
                     let t = &self.tabs[i];
                     let sel = i == self.sel;
-                    let label = if t.unread > 0 && !sel {
+                    let degraded = status_is_degraded(&t.status);
+                    let mut label = if t.unread > 0 && !sel {
                         format!("{}  ({})", t.title, t.unread)
                     } else {
                         t.title.to_string()
                     };
+                    if degraded {
+                        label.push_str("  [!]");
+                    }
                     let mut btn = egui::Button::new(RichText::new(label).size(15.0).strong())
                         .selected(sel)
                         .min_size(egui::vec2(150.0, 30.0));
@@ -1944,7 +2985,7 @@ impl eframe::App for App {
                     } else if t.unread > 0 && !sel {
                         btn = btn.fill(Color32::from_rgb(170, 100, 20));
                     }
-                    if ui.add(btn).clicked() {
+                    if ui.add(btn).on_hover_text(&t.status).clicked() {
                         self.sel = i;
                         self.tabs[i].unread = 0;
                     }
@@ -1953,7 +2994,8 @@ impl eframe::App for App {
         });
 
         egui::Panel::bottom("status").show(ui, |ui| {
-            let h = self.health.lock().unwrap().clone();
+            let h = lock_unpoisoned(&self.health).clone();
+            let wg_msg = lock_unpoisoned(&self.wg_msg).clone();
             ui.horizontal(|ui| {
                 #[cfg(windows)]
                 {
@@ -1986,8 +3028,17 @@ impl eframe::App for App {
                             RichText::new("WireGuard: DOWN")
                                 .color(Color32::from_rgb(255, 110, 110)),
                         );
-                        if ui.button("Start WireGuard").clicked() {
-                            self.wg_msg = start_wg();
+                        let starting = self.wg_starting.load(Ordering::Acquire);
+                        if ui
+                            .add_enabled(!starting, egui::Button::new("Start WireGuard"))
+                            .clicked()
+                        {
+                            start_wg_async(
+                                false,
+                                self.wg_msg.clone(),
+                                self.wg_starting.clone(),
+                                ctx.clone(),
+                            );
                         }
                     }
                 }
@@ -2035,9 +3086,9 @@ impl eframe::App for App {
                     ui.separator();
                     ui.label(RichText::new(&h.note).color(Color32::from_rgb(255, 150, 50)));
                 }
-                if !self.wg_msg.is_empty() {
+                if !wg_msg.is_empty() {
                     ui.separator();
-                    ui.label(&self.wg_msg);
+                    ui.label(&wg_msg);
                 }
                 if !self.copy_note.is_empty() {
                     ui.separator();
@@ -2123,6 +3174,10 @@ impl eframe::App for App {
                     if ui.button("clear").clicked() {
                         clear_now = true;
                     }
+                    if ui.button("reconnect").clicked() {
+                        t.reconnect_req.store(true, Ordering::Release);
+                        t.status = "reconnecting…".into();
+                    }
                 }
                 ui.separator();
                 if ui
@@ -2142,7 +3197,11 @@ impl eframe::App for App {
                     t.anchor = None;
                 }
                 ui.separator();
-                ui.label(RichText::new(&t.status).italics());
+                let mut status_rt = RichText::new(&t.status).italics();
+                if let Some(c) = status_color(&t.status) {
+                    status_rt = status_rt.color(c);
+                }
+                ui.label(status_rt);
                 ui.label(format!("· {} lines", t.lines.len()));
                 if !t.picked.is_empty() || text_sel {
                     ui.label(
@@ -2481,8 +3540,12 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for c in self.children.lock().unwrap().iter_mut() {
+        self.stop_flag.store(true, Ordering::Release);
+        debug_log::log_event("app", "shutdown", "");
+        let mut drained: Vec<Child> = lock_unpoisoned(&self.children).drain(..).collect();
+        for c in &mut drained {
             let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -2536,28 +3599,40 @@ fn run_check(secs: u64) -> i32 {
                 Err(e) => return (title, Vec::new(), "FAIL", format!("cannot run ssh: {e}")),
             };
             // ssh's stderr, read as it comes: "Authenticated to" = logged in; the rest is the error
-            let errlog = Arc::new(Mutex::new(Vec::<String>::new()));
-            let err = child.stderr.take().unwrap();
+            let errlog = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(256)));
+            let err = child.stderr.take().expect("stderr was piped");
             let el = errlog.clone();
             thread::spawn(move || {
-                for l in BufReader::new(err).lines().map_while(Result::ok) {
-                    el.lock().unwrap().push(l);
-                }
+                let _ = catch_unwind(AssertUnwindSafe(move || {
+                    let mut reader = BufReader::new(err);
+                    while let Ok(Some(l)) =
+                        read_line_lossy_bounded(&mut reader, MAX_STDERR_LINE_BYTES)
+                    {
+                        let mut q = lock_unpoisoned(&el);
+                        if q.len() >= 256 {
+                            q.pop_front();
+                        }
+                        q.push_back(l);
+                    }
+                }));
             });
             let (tx, rx) = mpsc::channel();
-            let out = child.stdout.take().unwrap();
+            let out = child.stdout.take().expect("stdout was piped");
             thread::spawn(move || {
-                for l in BufReader::new(out).lines().map_while(Result::ok) {
-                    if tx.send(l).is_err() {
-                        break;
+                let _ = catch_unwind(AssertUnwindSafe(move || {
+                    let mut reader = BufReader::new(out);
+                    while let Ok(Some(l)) = read_line_lossy_bounded(&mut reader, MAX_LINE_BYTES) {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
                     }
-                }
+                }));
             });
             let mut lines = Vec::new();
             let mut closed = false;
             loop {
                 let until = if lines.is_empty() { deadline.max(quiet_floor) } else { deadline };
-                let left = until.saturating_duration_since(std::time::Instant::now());
+                let left = until.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(left.min(Duration::from_millis(500))) {
                     Ok(l) => lines.push(l),
                     Err(mpsc::RecvTimeoutError::Timeout) if left.is_zero() => break,
@@ -2568,20 +3643,37 @@ fn run_check(secs: u64) -> i32 {
                     }
                 }
             }
-            let authed = || errlog.lock().unwrap().iter().any(|l| l.starts_with("Authenticated to "));
+            let authed = || {
+                lock_unpoisoned(&errlog)
+                    .iter()
+                    .any(|l| l.starts_with("Authenticated to "))
+            };
             // the error, without ssh's verbose chatter
             let err_tail = || {
                 thread::sleep(Duration::from_millis(200)); // let the reader catch up
-                let log = errlog.lock().unwrap();
+                let log = lock_unpoisoned(&errlog);
                 log.iter()
                     .rev()
                     .find(|l| !(l.starts_with("Authenticated to ") || l.starts_with("Transferred: ") || l.starts_with("Bytes per second")))
                     .map(|l| l.trim().to_string())
                     .unwrap_or_default()
             };
-            // stdout closed = the command ended: wait for its status (it closes stdout a moment
-            // before it can be reaped, so try_wait() could still say "running")
-            let status = if closed { child.wait().map(Some) } else { child.try_wait() };
+            // stdout closed = the command ended: wait briefly for its exit status, then kill if stuck
+            let status = if closed {
+                let grace = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(Some(st)),
+                        Ok(None) if Instant::now() < grace => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Ok(None) => break Ok(None),
+                        Err(e) => break Err(e),
+                    }
+                }
+            } else {
+                child.try_wait()
+            };
             let (state, detail) = match status {
                 // still running: streaming or computing, if ssh logged in
                 Ok(None) => {
@@ -2640,20 +3732,34 @@ fn version_line() -> String {
     version::format_version_line(env!("CARGO_PKG_VERSION"), option_env!("YALT_GIT_DESCRIBE"))
 }
 
+fn default_debug_log_path() -> PathBuf {
+    let localappdata = std::env::var("LOCALAPPDATA").ok();
+    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+    debug_log::default_debug_log_path_for(
+        cfg!(windows),
+        localappdata.as_deref(),
+        xdg_state.as_deref(),
+        &home(),
+    )
+}
+
 fn print_help() {
     println!(
         "YaLt {} — Yet another Log tool (tail remote logs over SSH in tabs)\n\n\
          USAGE:\n  \
-           yalt [--config FILE] [--tab N] [--check [SECONDS]]\n  \
+           yalt [--config FILE] [--tab N] [--debug | --debug-log FILE] [--check [SECONDS]]\n  \
            yalt --help | --version\n\n\
          OPTIONS:\n  \
            --config FILE      TOML config file (default: {})\n  \
            --tab N            initial tab index (0-based; last tab is Digest when digest_file is set)\n  \
+           --debug            log timestamped connection state changes to {}\n  \
+           --debug-log FILE   log timestamped connection state changes to FILE (env: YALT_DEBUG_LOG)\n  \
            --check [SECONDS]  headless connection check for all tabs (default 20 s), no window\n  \
            -h, --help         print this help and exit\n  \
            -V, --version      print version and exit",
         version_suffix(),
-        default_config_path()
+        default_config_path(),
+        default_debug_log_path().display()
     );
 }
 
@@ -2763,6 +3869,37 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let env_debug = std::env::var("YALT_DEBUG_LOG").ok();
+    match debug_log::parse_debug_log_target(
+        &args,
+        env_debug.as_deref(),
+        default_debug_log_path(),
+        expand,
+    ) {
+        Ok(Some(log_path)) => match debug_log::init_global(log_path.clone()) {
+            Ok(p) => {
+                debug_log::log_event(
+                    "app",
+                    "start",
+                    &format!(
+                        "version={} tabs={} stale_secs={}",
+                        version_suffix(),
+                        config.tabs.len(),
+                        config.stale_secs
+                    ),
+                );
+                eprintln!("yalt: debug log: {}", p.display());
+            }
+            Err(e) => {
+                eprintln!("yalt: warning: cannot open debug log {}: {e}", log_path.display());
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("yalt: {e}");
+            std::process::exit(2);
+        }
+    }
     let title = config.title.clone();
     let _ = CFG.set(config);
     if let Some(i) = args.iter().position(|a| a == "--check") {
@@ -2790,7 +3927,6 @@ mod tests {
     };
     use std::collections::{BTreeSet, VecDeque};
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc;
 
     #[test]
     fn sr36_rsync_e_paths() {
@@ -3294,7 +4430,7 @@ SERVICE_NAME: WireGuardTunnel$office
     }
 
     fn dummy_digest_tab() -> Tab {
-        let (_tx, rx) = mpsc::channel();
+        let (_tx, rx) = super::tab_channel();
         Tab {
             title: "Digest".into(),
             lines: VecDeque::new(),
@@ -3307,6 +4443,7 @@ SERVICE_NAME: WireGuardTunnel$office
             seen_problems: String::new(),
             status: String::new(),
             rx,
+            reconnect_req: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             filter: String::new(),
             follow: false,
             kind: Kind::File,
@@ -3819,5 +4956,516 @@ SERVICE_NAME: WireGuardTunnel$office
             format_version_line("0.2.0", Some(&over_64)),
             "yalt 0.2.0 (git unknown)"
         );
+    }
+
+    #[test]
+    fn read_line_lossy_bounded_handles_bad_utf8_and_huge_lines() {
+        let raw: &[u8] = b"first\r\nbad-\xff-\xfe-bytes\nafter\n";
+        let mut cursor = std::io::BufReader::new(raw);
+        assert_eq!(
+            super::read_line_lossy_bounded(&mut cursor, 1024).unwrap(),
+            Some("first".to_string())
+        );
+        let second = super::read_line_lossy_bounded(&mut cursor, 1024)
+            .unwrap()
+            .unwrap();
+        assert!(second.starts_with("bad-"));
+        assert!(second.contains('\u{fffd}'));
+        assert!(second.ends_with("-bytes"));
+        assert_eq!(
+            super::read_line_lossy_bounded(&mut cursor, 1024).unwrap(),
+            Some("after".to_string())
+        );
+        assert_eq!(
+            super::read_line_lossy_bounded(&mut cursor, 1024).unwrap(),
+            None
+        );
+
+        // Oversized line is capped cleanly and subsequent lines remain intact.
+        let huge = format!("{}\nnext-line\n", "x".repeat(500));
+        let mut cursor2 = std::io::BufReader::new(huge.as_bytes());
+        let capped = super::read_line_lossy_bounded(&mut cursor2, 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(capped, format!("{} [truncated]", "x".repeat(64)));
+        assert_eq!(
+            super::read_line_lossy_bounded(&mut cursor2, 64).unwrap(),
+            Some("next-line".to_string())
+        );
+    }
+
+    #[test]
+    fn bounded_tab_queue_drops_oldest_lines_and_preserves_status() {
+        let (tx, rx) = super::tab_channel_with_cap(3);
+        assert!(tx.send(super::Msg::Line("l1".into())));
+        assert!(tx.send(super::Msg::Line("l2".into())));
+        assert!(tx.send(super::Msg::Line("l3".into())));
+        assert!(tx.send(super::Msg::Line("l4".into())));
+        assert!(tx.send(super::Msg::Status("live".into())));
+        assert_eq!(rx.dropped_lines(), 2);
+
+        let mut got = Vec::new();
+        while let Some(m) = rx.try_recv() {
+            match m {
+                super::Msg::Line(l) => got.push(format!("L:{l}")),
+                super::Msg::Status(s) => got.push(format!("S:{s}")),
+                _ => {}
+            }
+        }
+        assert_eq!(got, vec!["L:l3", "L:l4", "S:live"]);
+    }
+
+    #[test]
+    fn reconnect_quiet_refresh_suppresses_empty_marker_but_emits_new_lines() {
+        let mut d = ReconnectDeduper::new(20);
+        for l in ["l1", "l2"] {
+            d.push(l.into());
+        }
+        // Quiet refresh with 100% overlapping backlog -> no duplicate lines, no marker spam
+        d.start_quiet_reconnect();
+        assert_eq!(feed(&mut d, &["l1", "l2"]), Vec::<ReconnectEvent>::new());
+
+        // Quiet refresh with empty backlog -> still no marker spam
+        d.start_quiet_reconnect();
+        assert_eq!(d.finish_backlog(), Vec::<ReconnectEvent>::new());
+
+        // Quiet refresh with seamless overlap + next line -> dedupes l1/l2 and emits l3 seamlessly
+        d.start_quiet_reconnect();
+        assert_eq!(
+            feed(&mut d, &["l1", "l2", "l3"]),
+            vec![ReconnectEvent::Line("l3".into())]
+        );
+
+        // Quiet refresh where a real gap occurred (no overlap with tail) -> emits marker + new lines
+        d.start_quiet_reconnect();
+        assert_eq!(
+            feed(&mut d, &["after-gap-1", "after-gap-2"]),
+            vec![
+                ReconnectEvent::Marker,
+                ReconnectEvent::Line("after-gap-1".into()),
+                ReconnectEvent::Line("after-gap-2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn config_stale_secs_and_every_timeout_validation() {
+        let parsed: Config = toml::from_str(
+            r#"
+            stale_secs = 180
+            [[tabs]]
+            title = "Quiet"
+            command = "tail -F /var/log/quiet.log"
+            mode = "stream"
+            stale_secs = 0
+            [[tabs]]
+            title = "Check"
+            command = "uptime"
+            mode = "every"
+            interval_secs = 10
+            timeout_secs = 15
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.stale_secs, 180);
+        assert_eq!(parsed.tabs[0].effective_stale_secs(parsed.stale_secs), 0);
+        assert_eq!(
+            parsed.tabs[1].every_timeout(),
+            std::time::Duration::from_secs(15)
+        );
+
+        let bad: Config = toml::from_str(
+            r#"
+            [[tabs]]
+            title = "Bad"
+            command = "uptime"
+            mode = "every"
+            interval_secs = 10
+            timeout_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert!(bad.tabs[0].kind().is_err());
+    }
+
+    #[cfg(unix)]
+    fn sh_cmd(script: &str) -> std::process::Command {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", script]);
+        c
+    }
+
+    #[cfg(unix)]
+    fn collect_tab_msgs(
+        rx: &super::TabRx,
+        wait: std::time::Duration,
+        stop_when: impl Fn(&[String], &[String], &[String]) -> bool,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let deadline = std::time::Instant::now() + wait;
+        let mut lines = Vec::new();
+        let mut markers = Vec::new();
+        let mut statuses = Vec::new();
+        while std::time::Instant::now() < deadline {
+            while let Some(m) = rx.try_recv() {
+                match m {
+                    super::Msg::Line(l) => lines.push(l),
+                    super::Msg::Marker(k) => markers.push(k),
+                    super::Msg::Status(s) => statuses.push(s),
+                    super::Msg::Replace(v) => lines = v,
+                    super::Msg::ReplaceDigest { lines: v, .. } => lines = v,
+                }
+            }
+            if stop_when(&lines, &markers, &statuses) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        (lines, markers, statuses)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_does_not_deadlock_on_stderr_pipe_fill() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+
+        // Emit >128 KiB to stderr (exceeds 64 KiB Linux pipe buffer) between two stdout lines.
+        // On old YaLt this deadlocked permanently because stderr was never read until stdout EOF.
+        let script = r#"
+            printf 'line-before-stderr\n'
+            i=0
+            chunk='stderr-warning-0123456789abcdef0123456789abcdef0123456789abcdef0123\n'
+            while [ "$i" -lt 2100 ]; do
+                printf '%s' "$chunk" >&2
+                i=$((i + 1))
+            done
+            printf 'line-after-stderr-burst\n'
+            exec sleep 30
+        "#;
+        super::spawn_stream_with(
+            "stderr-test".into(),
+            move |_| Ok(sh_cmd(script)),
+            || true,
+            super::StreamTuning::for_stale_secs(300),
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _, statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(5), |l, _, _| {
+                l.iter().any(|s| s == "line-after-stderr-burst")
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(lines, vec!["line-before-stderr", "line-after-stderr-burst"]);
+        assert!(statuses.iter().any(|s| s == "live"), "statuses={statuses:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_survives_invalid_utf8_without_hanging() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+
+        // Emit valid UTF-8, raw 0xff byte, then more valid UTF-8 while keeping pipes open.
+        // On old YaLt, BufReader::lines().map_while(Result::ok) killed the reader on 0xff and
+        // spawn_stream blocked forever in err.read_to_string() while status stayed "live".
+        let script = r#"
+            printf 'line-1-ok\n'
+            printf 'line-2-bad-\377-byte\n'
+            printf 'line-3-after-bad-utf8\n'
+            exec sleep 30
+        "#;
+        super::spawn_stream_with(
+            "utf8-test".into(),
+            move |_| Ok(sh_cmd(script)),
+            || true,
+            super::StreamTuning::for_stale_secs(300),
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _, statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(4), |l, _, _| {
+                l.len() >= 3
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(lines.len(), 3, "lines={lines:?}");
+        assert_eq!(lines[0], "line-1-ok");
+        assert!(lines[1].contains('\u{fffd}'), "line2={:?}", lines[1]);
+        assert_eq!(lines[2], "line-3-after-bad-utf8");
+        assert!(statuses.iter().any(|s| s == "live"), "statuses={statuses:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_detects_silent_stall_shows_status_and_reconnects_deduped() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = calls.clone();
+
+        let tuning = super::StreamTuning {
+            quiet_warn: std::time::Duration::from_millis(350),
+            stale_timeout: Some(std::time::Duration::from_millis(1200)),
+            backoff_min: std::time::Duration::from_millis(200),
+            backoff_max: std::time::Duration::from_secs(2),
+            healthy_reset: std::time::Duration::from_secs(5),
+            backlog_settle: std::time::Duration::from_millis(200),
+            empty_connect_confirm: std::time::Duration::from_millis(500),
+            poll_tick: std::time::Duration::from_millis(100),
+        };
+
+        super::spawn_stream_with(
+            "stall-test".into(),
+            move |_first| {
+                let n = calls_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Initial stream prints two lines then stalls silently (like SIGSTOP).
+                    Ok(sh_cmd("printf 'initial-1\\ninitial-2\\n'; exec sleep 30"))
+                } else {
+                    // Reconnected stream replays overlap + missed line.
+                    Ok(sh_cmd(
+                        "printf 'initial-1\\ninitial-2\\nrecovered-3\\n'; exec sleep 30",
+                    ))
+                }
+            },
+            || true,
+            tuning,
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _markers, statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(6), |l, _, _| {
+                l.iter().any(|s| s == "recovered-3")
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected reconnect after stall"
+        );
+        // Overlap lines initial-1/initial-2 must NOT be duplicated.
+        assert_eq!(lines, vec!["initial-1", "initial-2", "recovered-3"]);
+        assert!(
+            statuses.iter().any(|s| s.contains("no data for ")),
+            "expected staleness status, got {statuses:?}"
+        );
+        assert!(
+            statuses.iter().any(|s| s.contains("reconnecting")),
+            "expected reconnecting status, got {statuses:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_worker_panic_is_visible_and_restarted() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = calls.clone();
+
+        let tuning = super::StreamTuning {
+            quiet_warn: std::time::Duration::from_secs(30),
+            stale_timeout: None,
+            backoff_min: std::time::Duration::from_millis(150),
+            backoff_max: std::time::Duration::from_secs(2),
+            healthy_reset: std::time::Duration::from_secs(5),
+            backlog_settle: std::time::Duration::from_millis(200),
+            empty_connect_confirm: std::time::Duration::from_millis(500),
+            poll_tick: std::time::Duration::from_millis(100),
+        };
+
+        super::spawn_stream_with(
+            "panic-test".into(),
+            move |_| {
+                let n = calls_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    panic!("simulated worker panic");
+                }
+                Ok(sh_cmd("printf 'recovered-after-panic\\n'; exec sleep 30"))
+            },
+            || true,
+            tuning,
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _, statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(4), |l, _, _| {
+                l.iter().any(|s| s == "recovered-after-panic")
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(lines, vec!["recovered-after-panic"]);
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.contains("simulated worker panic")),
+            "expected visible panic status, got {statuses:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_command_timeout_kills_hung_child_and_recovers() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = calls.clone();
+
+        super::spawn_every_with(
+            "every-timeout-test".into(),
+            move || {
+                let n = calls_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok(sh_cmd("exec sleep 30"))
+                } else {
+                    Ok(sh_cmd("printf 'healthy-output\\n'"))
+                }
+            },
+            || true,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(600),
+            tx,
+            children.clone(),
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _, statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(5), |l, _, _| {
+                l.iter().any(|s| s == "healthy-output")
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(lines, vec!["healthy-output"]);
+        assert!(
+            statuses.iter().any(|s| s.starts_with("timed out after")),
+            "expected timeout status, got {statuses:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_exponential_backoff_and_manual_reconnect() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = calls.clone();
+
+        let tuning = super::StreamTuning {
+            quiet_warn: std::time::Duration::from_secs(30),
+            stale_timeout: None,
+            backoff_min: std::time::Duration::from_secs(1),
+            backoff_max: std::time::Duration::from_secs(4),
+            healthy_reset: std::time::Duration::from_secs(30),
+            backlog_settle: std::time::Duration::from_millis(200),
+            empty_connect_confirm: std::time::Duration::from_secs(11),
+            poll_tick: std::time::Duration::from_millis(100),
+        };
+
+        super::spawn_stream_with(
+            "backoff-test".into(),
+            move |_| {
+                let n = calls_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    Ok(sh_cmd("printf 'ssh: refused\\n' >&2; exit 255"))
+                } else {
+                    Ok(sh_cmd("printf 'back-online\\n'; exec sleep 30"))
+                }
+            },
+            || true,
+            tuning,
+            tx,
+            children.clone(),
+            reconnect_req.clone(),
+            stop_flag.clone(),
+            ctx,
+        );
+
+        // Wait until we see both 1 s and 2 s backoff statuses, then trigger manual reconnect
+        // to cut the 2 s sleep short immediately.
+        let (_, _, mut statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(4), |_, _, st| {
+                st.iter().any(|s| s.contains("reconnecting in 2 s"))
+            });
+        reconnect_req.store(true, std::sync::atomic::Ordering::Release);
+        let (lines, _, more_statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(3), |l, _, _| {
+                l.iter().any(|s| s == "back-online")
+            });
+        statuses.extend(more_statuses);
+
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(
+            statuses.iter().any(|s| s.contains("reconnecting in 1 s")),
+            "expected initial 1 s backoff, got {statuses:?}"
+        );
+        assert!(
+            statuses.iter().any(|s| s.contains("reconnecting in 2 s")),
+            "expected doubled 2 s backoff, got {statuses:?}"
+        );
+        assert!(
+            statuses.iter().any(|s| s.contains("ssh: refused")),
+            "expected stderr reason in status, got {statuses:?}"
+        );
+        assert_eq!(lines, vec!["back-online"]);
     }
 }
