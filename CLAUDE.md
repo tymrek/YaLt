@@ -7,6 +7,7 @@ Workflow: `~/Rust/dev-workflow/WORKFLOW.md`. `design/` = plans and parking lot (
 | File | Authoritative for |
 |---|---|
 | `STATUS.md` | current state, open questions, next steps; read it first |
+| `docs/decisions.md` | append-only architecture and security decisions (`D-001`…) |
 | `README.md` | overview, install, usage, configuration |
 | `SECURITY.md` | security model, vulnerability reporting |
 | `yalt.example.toml` | example configuration |

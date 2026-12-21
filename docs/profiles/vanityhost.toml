@@ -20,6 +20,10 @@ heartbeat_key    = "~/.ssh/logmon_ed25519"
 # Optional local digest written atomically by vh-digest ("" hides the Digest tab).
 digest_file = "~/.local/state/vh-digest/latest.txt"
 
+# Stream staleness bounds: base 5 min, doubling up to 1 h on quiet tabs (reset on any new line).
+stale_secs     = 300
+stale_max_secs = 3600
+
 [[tabs]]
 title   = "Web · www"
 command = "weblog -w"

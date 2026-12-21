@@ -105,7 +105,8 @@ Copy [yalt.example.toml](yalt.example.toml) to `~/.config/yalt/yalt.toml` (or
 | `heartbeat_remote` | `""` | Optional Linux `rsync` source for status-bar health metrics (`level=`, `defcon=`, `disk_pct=`). `""` disables it. |
 | `heartbeat_key` | `""` | SSH key passed to `rsync -e` when `heartbeat_remote` is set. |
 | `digest_file` | `""` | Optional path to a locally updated digest file; enables the **Digest** tab when set. |
-| `stale_secs` | `300` | Silence timeout in seconds before a stream tab recycles its SSH session (`0` disables forced reconnect while still showing `"live · no data for N s"`). |
+| `stale_secs` | `300` | Base silence timeout in seconds before a stream tab recycles its SSH session (`0` disables forced reconnect while still showing `"live · no data for N s"`). |
+| `stale_max_secs` | `3600` | Upper bound in seconds for quiet-only staleness backoff (`>= 1`). When a staleness reconnect receives zero genuinely new lines beyond the deduplicated backlog, the next threshold doubles up to this cap (and resets to `stale_secs` as soon as a new line arrives). |
 | `[[tabs]]` | `System`, `Auth`, `Status` | Ordered list of tabs to open (fields below). |
 
 Each `[[tabs]]` entry supports:
@@ -117,7 +118,8 @@ Each `[[tabs]]` entry supports:
 | `mode` | `"stream"` | `"stream"` (tail continuously with reconnect deduplication) or `"every"` (re-run periodically). |
 | `interval_secs` | `60` | Re-run interval in seconds when `mode = "every"` (`>= 1`). |
 | `append_lines_flag` | `true` | When `mode = "stream"`, append `-n 200` on first connect and `-n 20` on reconnect (set `false` if your remote command does not accept a trailing `-n`). |
-| `stale_secs` | *(global `stale_secs`)* | Optional per-tab silence timeout override for `mode = "stream"` (e.g. `0` on a quiet tab or `60` on a busy tab). |
+| `stale_secs` | *(global `stale_secs`)* | Optional per-tab base silence timeout override for `mode = "stream"` (e.g. `0` on a quiet tab or `60` on a busy tab). |
+| `stale_max_secs` | *(global `stale_max_secs`)* | Optional per-tab cap in seconds for quiet-only staleness backoff (`>= 1`; set equal to `stale_secs` to disable quiet backoff on that tab). |
 | `timeout_secs` | `interval_secs` clamped to `30..=300` | Optional command timeout in seconds for `mode = "every"` (`>= 1`); hung commands are killed and retried on the next tick. |
 
 ### Reconnects, staleness detection, and resume guarantees
@@ -126,16 +128,27 @@ Each `[[tabs]]` entry supports:
   `ServerAliveInterval=15`, and `ServerAliveCountMax=3` (~45 s detection for half-open TCP or
   dropped WireGuard tunnels). `rsync` heartbeats use the same SSH keepalives plus a 30 s outer
   timeout.
-- **Silent-stream detection:** after 30 s with no output, a stream tab displays
-  `live · no data for N s`. Once `stale_secs` elapses (default 300 s), YaLt kills and reaps the
-  `ssh` child and reconnects with exponential backoff (`2 s → 4 s → 8 s → 16 s → 30 s`, reset
-  after a healthy session). You can also click **reconnect** in any stream tab at any time.
+- **Silent-stream detection and quiet-source backoff:** after 30 s with no output, a stream tab
+  displays `live · no data for N s`. Once the active staleness threshold elapses (starting at
+  `stale_secs`, default `300 s`), YaLt kills and reaps the `ssh` child and reconnects with
+  exponential retry backoff (`2 s → 4 s → 8 s → 16 s → 30 s`, reset after a healthy session).
+  - If a staleness-triggered reconnect receives **zero genuinely new lines** beyond the deduplicated
+    `-n 20` overlap backlog, YaLt treats the source as genuinely quiet and **doubles** the next
+    staleness threshold up to `stale_max_secs` (default `3600 s` = 1 hour:
+    `300 s → 600 s → 1200 s → 2400 s → 3600 s`). This reduces steady-state reconnects on quiet
+    tabs from ~285/day to **24/day** (~11× fewer SSH logins) while still recovering a truly hung
+    remote command within the bounded `stale_max_secs` ceiling.
+  - As soon as **any** genuinely new line arrives (live or recovered after a stall), the threshold
+    immediately resets to base `stale_secs` (`300 s`) so busy tabs recover quickly if they hang.
+  - You can also click **reconnect** in any stream tab at any time (which resets the threshold to
+    `stale_secs` immediately).
 - **What resume can and cannot guarantee:** when `append_lines_flag = true`, reconnects pass
   `-n 20` and deduplicate overlapping lines against the last 20 lines shown, avoiding duplicates
   and recovering up to 20 lines written during the gap (quiet staleness refreshes suppress the
-  `--- reconnected ---` marker when no gap occurred). Lines beyond a 20-line burst during an
-  outage, or gaps on commands with `append_lines_flag = false`, cannot be replayed because YaLt
-  runs generic read-only remote commands without remote cursor state.
+  `--- reconnected ---` marker when no gap occurred, including on initially empty tabs). Lines
+  beyond a 20-line burst during an outage, or gaps on commands with `append_lines_flag = false`,
+  cannot be replayed because YaLt runs generic read-only remote commands without remote cursor
+  state.
 
 ---
 

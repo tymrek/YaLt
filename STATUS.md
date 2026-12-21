@@ -2,6 +2,39 @@
 
 Read this first. Newest entry at the top.
 
+## 2026-12-21T15:43-05:00: quiet-source staleness backoff and SSH multiplexing proposal
+
+- **State:** Following the ~28 h soak test of `fix/stall` (`aeb7fea`), quiet stream tabs were
+  reconnecting every 5 minutes (~225–285 SSH logins/day per quiet tab) even though `ReconnectDeduper`
+  cleanly suppressed duplicates and markers. Implemented **quiet-only exponential staleness backoff**
+  (D-001 in `docs/decisions.md`): when a staleness reconnect emits zero genuinely new lines beyond
+  the deduplicated `-n 20` backlog, the next threshold doubles (`300 s → 600 s → 1200 s → 2400 s →
+  3600 s`) up to configurable `stale_max_secs` (default `3600`, global and per-tab, fail-closed on
+  `0`), resetting immediately to `stale_secs` on any genuinely new line or manual reconnect. Also
+  suppressed a spurious `--- reconnected ---` marker on initially empty tabs during quiet refreshes,
+  and logged `new_lines` + `next_stale_secs` in `stale_timeout` debug events. Wrote the SSH
+  connection multiplexing (`ControlMaster` / `ControlPersist`) security trade-off proposal as D-002
+  (not implemented, awaiting owner decision). Updated `README.md`, `CLAUDE.md`, `yalt.example.toml`,
+  `docs/profiles/vanityhost.toml`, `docs/decisions.md`, and `CHANGELOG.md`.
+- **Verification:** `cargo clippy --locked --all-targets -- -D warnings` clean; `cargo test --locked`
+  **43 passed, 0 failed** (including `stream_detects_silent_stall_shows_status_and_reconnects_deduped`
+  plus 3 new quiet-backoff / reset / config-validation tests); `tests/version.sh` **8 passed, 0 failed**.
+- **Work in progress:** branch `fix/quiet-reconnect` stacked on `fix/stall` (`aeb7fea`) in worktree
+  `~/yalt-quiet` (owner's `~/Rust/yalt` checkout on `fix/version-git` untouched; `~/yalt-stall` on
+  `fix/stall` untouched). **Not merged, not pushed.**
+- **Merge queue:** `fix/stall` → `fix/quiet-reconnect` (fast-forward chain onto `main`).
+- **Open questions:**
+  - **D-002 (SSH multiplexing):** Does the owner want an opt-in Linux-only `ssh_multiplex` mode for
+    restricted `ForceCommand` viewer accounts (also cutting ~1,566/day `mode = "every"` SSH logins),
+    or leave independent per-tab SSH processes as-is?
+  - Needs a fresh multi-hour soak run from `~/yalt-quiet` by the owner to confirm quiet reconnect
+    rate drops as designed in production.
+  - `SECURITY.md` still has no "Supported versions" section (carried from 2026-12-17).
+  - Windows cross-compilation (`x86_64-pc-windows-msvc`) was not run in this session.
+- **Next steps:** Owner reviews `.prompts/neon-report.md` and `docs/decisions.md` (D-001, D-002),
+  optionally soaks the release build from `~/yalt-quiet`, then fast-forward merges `fix/stall` and
+  `fix/quiet-reconnect` into `main` when satisfied.
+
 ## 2026-12-20T06:54-05:00: fix silent-stream stalls, pipe deadlocks, and add debug logging
 
 - **State:** investigated owner's silent-stream stall report ("window looked fine, data wasn't updating").

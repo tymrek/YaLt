@@ -11,8 +11,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Connection-lifecycle debug logging via `--debug`, `--debug-log FILE`, or `YALT_DEBUG_LOG`
   (`src/debug_log.rs`, 2026-12-20): writes UTC ISO-8601 timestamped state transitions (without
   log payloads or secrets) to `$XDG_STATE_HOME/yalt/debug.log` (mode `0600`, rotated at 5 MiB).
-- Configurable stream staleness timeout (`stale_secs`, default `300`, overridable per `[[tabs]]`),
-  per-source silence display (`live · no data for N s`), degraded-tab `[!]` indicator and status
+- Configurable stream staleness timeout (`stale_secs`, default `300`) and quiet-only staleness
+  backoff cap (`stale_max_secs`, default `3600`, overridable per `[[tabs]]`, 2026-12-21): quiet
+  tabs with zero genuinely new lines beyond the deduplicated reconnect backlog double their
+  threshold (`300 s → 600 s → 1200 s → 2400 s → 3600 s`) and reset immediately on any new line,
+  cutting quiet-tab SSH reconnects by >91% while keeping hung-command recovery bounded.
+- Per-source silence display (`live · no data for N s`), degraded-tab `[!]` indicator and status
   tooltips, and a manual **reconnect** button on stream tabs.
 - Configurable command timeout (`timeout_secs`) for `mode = "every"` tabs (default
   `interval_secs` clamped to `30..=300`).

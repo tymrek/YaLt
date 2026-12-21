@@ -32,6 +32,7 @@ const RECONNECT_BACKLOG: usize = 20;
 const RECONNECTED_MARKER: &str = "\u{1b}[90m--- reconnected ---\u{1b}[0m";
 const DIGEST_POLL_SECS: u64 = 60;
 const DEFAULT_STALE_SECS: u64 = 300;
+const DEFAULT_STALE_MAX_SECS: u64 = 3600;
 const QUIET_WARN_SECS: u64 = 30;
 const RECONNECT_BACKOFF_MIN_SECS: u64 = 2;
 const RECONNECT_BACKOFF_MAX_SECS: u64 = 30;
@@ -47,6 +48,10 @@ fn default_tab_interval() -> u64 {
 
 fn default_stale_secs() -> u64 {
     DEFAULT_STALE_SECS
+}
+
+fn default_stale_max_secs() -> u64 {
+    DEFAULT_STALE_MAX_SECS
 }
 
 fn default_true() -> bool {
@@ -87,6 +92,9 @@ struct TabConfig {
     /// Optional per-tab override of `stale_secs` (`0` disables forced reconnect on silence).
     #[serde(default)]
     stale_secs: Option<u64>,
+    /// Optional per-tab cap in seconds for quiet-only staleness backoff (`>= 1`; defaults to global `stale_max_secs`).
+    #[serde(default)]
+    stale_max_secs: Option<u64>,
     /// Optional command timeout in seconds when `mode = "every"` (defaults to `interval_secs.clamp(30, 300)`).
     #[serde(default)]
     timeout_secs: Option<u64>,
@@ -94,6 +102,9 @@ struct TabConfig {
 
 impl TabConfig {
     fn kind(&self) -> Result<Kind, String> {
+        if self.stale_max_secs == Some(0) {
+            return Err(format!("tab {:?}: stale_max_secs must be >= 1", self.title));
+        }
         if self.timeout_secs == Some(0) {
             return Err(format!("tab {:?}: timeout_secs must be >= 1", self.title));
         }
@@ -115,6 +126,10 @@ impl TabConfig {
 
     fn effective_stale_secs(&self, global_stale_secs: u64) -> u64 {
         self.stale_secs.unwrap_or(global_stale_secs)
+    }
+
+    fn effective_stale_max_secs(&self, global_stale_max_secs: u64) -> u64 {
+        self.stale_max_secs.unwrap_or(global_stale_max_secs)
     }
 
     fn every_timeout(&self) -> Duration {
@@ -143,6 +158,7 @@ fn default_tabs() -> Vec<TabConfig> {
             interval_secs: 60,
             append_lines_flag: true,
             stale_secs: None,
+            stale_max_secs: None,
             timeout_secs: None,
         },
         TabConfig {
@@ -152,6 +168,7 @@ fn default_tabs() -> Vec<TabConfig> {
             interval_secs: 60,
             append_lines_flag: true,
             stale_secs: None,
+            stale_max_secs: None,
             timeout_secs: None,
         },
         TabConfig {
@@ -161,6 +178,7 @@ fn default_tabs() -> Vec<TabConfig> {
             interval_secs: 60,
             append_lines_flag: true,
             stale_secs: None,
+            stale_max_secs: None,
             timeout_secs: None,
         },
     ]
@@ -190,6 +208,11 @@ struct Config {
     /// Silence timeout in seconds before a stream tab recycles its SSH session (default 300; 0 disables).
     #[serde(default = "default_stale_secs")]
     stale_secs: u64,
+    /// Upper bound in seconds for quiet-only staleness backoff (default 3600; >= 1).
+    /// When a staleness reconnect receives zero new lines beyond the deduplicated backlog,
+    /// the next silence threshold doubles up to this cap and resets immediately on any new line.
+    #[serde(default = "default_stale_max_secs")]
+    stale_max_secs: u64,
     /// Tabs to open over ssh (`[[tabs]]`); generic journalctl/uptime defaults when omitted.
     tabs: Vec<TabConfig>,
 }
@@ -206,6 +229,7 @@ impl Default for Config {
             heartbeat_key: String::new(),
             digest_file: String::new(),
             stale_secs: DEFAULT_STALE_SECS,
+            stale_max_secs: DEFAULT_STALE_MAX_SECS,
             tabs: default_tabs(),
         }
     }
@@ -520,6 +544,9 @@ fn load_config_from_paths(
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("{path}: {e}\ncopy yalt.example.toml there and set your values"))?;
     let mut c: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    if c.stale_max_secs == 0 {
+        return Err(format!("{path}: stale_max_secs must be >= 1"));
+    }
     if c.tabs.is_empty() {
         return Err(format!("{path}: [[tabs]] must define at least one tab"));
     }
@@ -744,7 +771,7 @@ impl ReconnectDeduper {
 
         if st.tail.is_empty() {
             let mut out = Vec::new();
-            if !st.marker_emitted {
+            if !st.marker_emitted && st.emit_marker_if_empty {
                 out.push(ReconnectEvent::Marker);
             }
             self.record(&line);
@@ -1508,6 +1535,7 @@ fn send_events(events: Vec<ReconnectEvent>, tx: &TabTx, ctx: &egui::Context) -> 
 struct StreamTuning {
     quiet_warn: Duration,
     stale_timeout: Option<Duration>,
+    stale_timeout_max: Option<Duration>,
     backoff_min: Duration,
     backoff_max: Duration,
     healthy_reset: Duration,
@@ -1517,10 +1545,13 @@ struct StreamTuning {
 }
 
 impl StreamTuning {
-    fn for_stale_secs(stale_secs: u64) -> Self {
+    fn for_stale(stale_secs: u64, stale_max_secs: u64) -> Self {
+        let base = (stale_secs > 0).then(|| Duration::from_secs(stale_secs));
+        let max = base.map(|b| Duration::from_secs(stale_max_secs).max(b));
         Self {
             quiet_warn: Duration::from_secs(QUIET_WARN_SECS),
-            stale_timeout: (stale_secs > 0).then(|| Duration::from_secs(stale_secs)),
+            stale_timeout: base,
+            stale_timeout_max: max,
             backoff_min: Duration::from_secs(RECONNECT_BACKOFF_MIN_SECS),
             backoff_max: Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS),
             healthy_reset: Duration::from_secs(30),
@@ -1529,6 +1560,36 @@ impl StreamTuning {
             poll_tick: Duration::from_millis(500),
         }
     }
+
+    #[cfg(test)]
+    fn for_stale_secs(stale_secs: u64) -> Self {
+        Self::for_stale(stale_secs, DEFAULT_STALE_MAX_SECS)
+    }
+}
+
+/// Compute the next staleness threshold after a `stale_timeout` disconnect.
+///
+/// If the session emitted at least one genuinely new line (beyond any deduplicated reconnect
+/// backlog), the threshold resets to `base`. Otherwise the quiet tab doubles its threshold up
+/// to `max` (never below `base`, saturating to avoid overflow), so genuinely quiet sources stop
+/// churning SSH logins every 5 minutes while a hung remote command still recovers within `max`.
+fn next_stale_limit(
+    base: Option<Duration>,
+    max: Option<Duration>,
+    current: Option<Duration>,
+    emitted_new_line: bool,
+) -> Option<Duration> {
+    let base = base?;
+    if emitted_new_line {
+        return Some(base);
+    }
+    let cur = current.unwrap_or(base);
+    let cap = max.unwrap_or(base).max(base);
+    Some(cur.saturating_mul(2).min(cap))
+}
+
+fn events_have_line(events: &[ReconnectEvent]) -> bool {
+    events.iter().any(|e| matches!(e, ReconnectEvent::Line(_)))
 }
 
 enum ReaderMsg {
@@ -1686,6 +1747,7 @@ fn run_stream_loop<F, W>(
     let mut next_reconnect_quiet = false;
     let mut attempt: u64 = 0;
     let mut backoff = tuning.backoff_min;
+    let mut current_stale = tuning.stale_timeout;
     let mut deduper = ReconnectDeduper::new(RECONNECT_BACKLOG);
 
     loop {
@@ -1800,6 +1862,7 @@ fn run_stream_loop<F, W>(
         let started = Instant::now();
         let mut last_activity = started;
         let mut saw_line = false;
+        let mut emitted_new_line = false;
         let mut announced_live = false;
         let mut last_quiet_shown: Option<u64> = None;
 
@@ -1838,6 +1901,10 @@ fn run_stream_loop<F, W>(
                         ctx.request_repaint();
                     }
                     let events = deduper.push(line);
+                    if events_have_line(&events) {
+                        emitted_new_line = true;
+                        current_stale = tuning.stale_timeout;
+                    }
                     if !send_events(events, tx, ctx) {
                         let _ = kill_and_reap_child(children, pid);
                         *lock_unpoisoned(active_pid) = None;
@@ -1849,7 +1916,12 @@ fn run_stream_loop<F, W>(
                 Ok(ReaderMsg::IoError(err_msg)) => {
                     if deduper.is_reconnecting() {
                         if saw_line {
-                            let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                            let events = deduper.finish_backlog();
+                            if events_have_line(&events) {
+                                emitted_new_line = true;
+                                current_stale = tuning.stale_timeout;
+                            }
+                            let _ = send_events(events, tx, ctx);
                         } else {
                             deduper.abort_reconnect();
                         }
@@ -1859,7 +1931,12 @@ fn run_stream_loop<F, W>(
                 Ok(ReaderMsg::Panicked(panic_msg)) => {
                     if deduper.is_reconnecting() {
                         if saw_line {
-                            let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                            let events = deduper.finish_backlog();
+                            if events_have_line(&events) {
+                                emitted_new_line = true;
+                                current_stale = tuning.stale_timeout;
+                            }
+                            let _ = send_events(events, tx, ctx);
                         } else {
                             deduper.abort_reconnect();
                         }
@@ -1872,6 +1949,10 @@ fn run_stream_loop<F, W>(
                             || (!saw_line && started.elapsed() >= tuning.empty_connect_confirm))
                     {
                         let events = deduper.finish_backlog();
+                        if events_have_line(&events) {
+                            emitted_new_line = true;
+                            current_stale = tuning.stale_timeout;
+                        }
                         if !send_events(events, tx, ctx) {
                             let _ = kill_and_reap_child(children, pid);
                             *lock_unpoisoned(active_pid) = None;
@@ -1887,20 +1968,33 @@ fn run_stream_loop<F, W>(
                         ctx.request_repaint();
                     }
                     let silent = last_activity.elapsed();
-                    if let Some(limit) = tuning.stale_timeout {
+                    if let Some(limit) = current_stale {
                         if silent >= limit {
                             if deduper.is_reconnecting() {
                                 if saw_line {
-                                    let _ = send_events(deduper.finish_backlog(), tx, ctx);
+                                    let events = deduper.finish_backlog();
+                                    if events_have_line(&events) {
+                                        emitted_new_line = true;
+                                    }
+                                    let _ = send_events(events, tx, ctx);
                                 } else {
                                     deduper.abort_reconnect();
                                 }
                             }
                             let silent_secs = silent.as_secs();
+                            let next_limit = next_stale_limit(
+                                tuning.stale_timeout,
+                                tuning.stale_timeout_max,
+                                current_stale,
+                                emitted_new_line,
+                            );
                             debug_log::log_event(
                                 title,
                                 "stale_timeout",
-                                &format!("pid={pid} silent_secs={silent_secs}"),
+                                &format!(
+                                    "pid={pid} silent_secs={silent_secs} new_lines={emitted_new_line} next_stale_secs={}",
+                                    next_limit.map_or(0, |d| d.as_secs())
+                                ),
                             );
                             let _ = tx.send(Msg::Status(format!(
                                 "no data for {silent_secs} s; reconnecting…"
@@ -1930,6 +2024,10 @@ fn run_stream_loop<F, W>(
                     if deduper.is_reconnecting() {
                         if saw_line {
                             let events = deduper.finish_backlog();
+                            if events_have_line(&events) {
+                                emitted_new_line = true;
+                                current_stale = tuning.stale_timeout;
+                            }
                             if !send_events(events, tx, ctx) {
                                 let _ = kill_and_reap_child(children, pid);
                                 *lock_unpoisoned(active_pid) = None;
@@ -1971,16 +2069,26 @@ fn run_stream_loop<F, W>(
         let delay = match &disconnect_reason {
             DisconnectReason::Manual => {
                 backoff = tuning.backoff_min;
+                current_stale = tuning.stale_timeout;
                 Duration::ZERO
             }
             DisconnectReason::Stale(_) => {
                 next_reconnect_quiet = true;
                 backoff = tuning.backoff_min;
+                current_stale = next_stale_limit(
+                    tuning.stale_timeout,
+                    tuning.stale_timeout_max,
+                    current_stale,
+                    emitted_new_line,
+                );
                 tuning.backoff_min
             }
             DisconnectReason::Eof
             | DisconnectReason::ReaderError(_)
             | DisconnectReason::ReaderPanic(_) => {
+                if emitted_new_line {
+                    current_stale = tuning.stale_timeout;
+                }
                 if saw_line && started.elapsed() >= tuning.healthy_reset {
                     backoff = tuning.backoff_min;
                 }
@@ -2644,8 +2752,10 @@ impl App {
                 let reconnect_req = Arc::new(AtomicBool::new(false));
                 match kind {
                     Kind::Stream => {
-                        let tuning =
-                            StreamTuning::for_stale_secs(tc.effective_stale_secs(cfg().stale_secs));
+                        let tuning = StreamTuning::for_stale(
+                            tc.effective_stale_secs(cfg().stale_secs),
+                            tc.effective_stale_max_secs(cfg().stale_max_secs),
+                        );
                         spawn_stream(
                             tc.title.clone(),
                             remote,
@@ -3882,10 +3992,11 @@ fn main() {
                     "app",
                     "start",
                     &format!(
-                        "version={} tabs={} stale_secs={}",
+                        "version={} tabs={} stale_secs={} stale_max_secs={}",
                         version_suffix(),
                         config.tabs.len(),
-                        config.stale_secs
+                        config.stale_secs,
+                        config.stale_max_secs
                     ),
                 );
                 eprintln!("yalt: debug log: {}", p.display());
@@ -5046,6 +5157,50 @@ SERVICE_NAME: WireGuardTunnel$office
                 ReconnectEvent::Line("after-gap-2".into()),
             ]
         );
+        // Quiet refresh on an initially empty tab must not emit a spurious marker before line 1
+        let mut empty = ReconnectDeduper::new(20);
+        empty.start_quiet_reconnect();
+        assert_eq!(
+            empty.push("first-ever".into()),
+            vec![ReconnectEvent::Line("first-ever".into())]
+        );
+    }
+
+    #[test]
+    fn next_stale_limit_doubles_up_to_cap_and_resets_on_new_line() {
+        use std::time::Duration;
+        let base = Some(Duration::from_secs(300));
+        let cap = Some(Duration::from_secs(3600));
+
+        // Disabled when base is None
+        assert_eq!(super::next_stale_limit(None, cap, None, false), None);
+
+        // Quiet cycles double 300 -> 600 -> 1200 -> 2400 -> 3600 -> 3600
+        let mut cur = base;
+        let mut seq = Vec::new();
+        for _ in 0..5 {
+            cur = super::next_stale_limit(base, cap, cur, false);
+            seq.push(cur.unwrap().as_secs());
+        }
+        assert_eq!(seq, vec![600, 1200, 2400, 3600, 3600]);
+
+        // Any new line resets immediately back to base
+        assert_eq!(super::next_stale_limit(base, cap, cur, true), base);
+
+        // Cap below base never shrinks below explicit base
+        assert_eq!(
+            super::next_stale_limit(
+                Some(Duration::from_secs(7200)),
+                Some(Duration::from_secs(3600)),
+                Some(Duration::from_secs(7200)),
+                false,
+            ),
+            Some(Duration::from_secs(7200))
+        );
+
+        // Huge durations saturate without overflow/panic
+        let huge = Some(Duration::from_secs(u64::MAX));
+        assert_eq!(super::next_stale_limit(huge, huge, huge, false), huge);
     }
 
     #[test]
@@ -5053,11 +5208,17 @@ SERVICE_NAME: WireGuardTunnel$office
         let parsed: Config = toml::from_str(
             r#"
             stale_secs = 180
+            stale_max_secs = 1800
             [[tabs]]
             title = "Quiet"
             command = "tail -F /var/log/quiet.log"
             mode = "stream"
             stale_secs = 0
+            [[tabs]]
+            title = "BackedOff"
+            command = "tail -F /var/log/a.log"
+            mode = "stream"
+            stale_max_secs = 900
             [[tabs]]
             title = "Check"
             command = "uptime"
@@ -5068,13 +5229,27 @@ SERVICE_NAME: WireGuardTunnel$office
         )
         .unwrap();
         assert_eq!(parsed.stale_secs, 180);
+        assert_eq!(parsed.stale_max_secs, 1800);
         assert_eq!(parsed.tabs[0].effective_stale_secs(parsed.stale_secs), 0);
         assert_eq!(
-            parsed.tabs[1].every_timeout(),
+            parsed.tabs[1].effective_stale_max_secs(parsed.stale_max_secs),
+            900
+        );
+        let tuning = super::StreamTuning::for_stale(
+            parsed.tabs[1].effective_stale_secs(parsed.stale_secs),
+            parsed.tabs[1].effective_stale_max_secs(parsed.stale_max_secs),
+        );
+        assert_eq!(tuning.stale_timeout, Some(std::time::Duration::from_secs(180)));
+        assert_eq!(
+            tuning.stale_timeout_max,
+            Some(std::time::Duration::from_secs(900))
+        );
+        assert_eq!(
+            parsed.tabs[2].every_timeout(),
             std::time::Duration::from_secs(15)
         );
 
-        let bad: Config = toml::from_str(
+        let bad_timeout: Config = toml::from_str(
             r#"
             [[tabs]]
             title = "Bad"
@@ -5085,7 +5260,36 @@ SERVICE_NAME: WireGuardTunnel$office
             "#,
         )
         .unwrap();
-        assert!(bad.tabs[0].kind().is_err());
+        assert!(bad_timeout.tabs[0].kind().is_err());
+
+        let bad_tab_cap: Config = toml::from_str(
+            r#"
+            [[tabs]]
+            title = "BadCap"
+            command = "journalctl -f"
+            mode = "stream"
+            stale_max_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert!(bad_tab_cap.tabs[0].kind().is_err());
+
+        // Global stale_max_secs = 0 is rejected fail-closed by load_config_from_paths
+        let tmp = std::env::temp_dir().join(format!(
+            "yalt-bad-stale-max-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            "stale_max_secs = 0\n[[tabs]]\ntitle = \"Sys\"\ncommand = \"journalctl -f\"\n",
+        )
+        .unwrap();
+        let err = super::load_config_from_paths(Some(tmp.to_str().unwrap()), "", "").err();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("stale_max_secs")),
+            "expected stale_max_secs error, got {err:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -5232,6 +5436,7 @@ SERVICE_NAME: WireGuardTunnel$office
         let tuning = super::StreamTuning {
             quiet_warn: std::time::Duration::from_millis(350),
             stale_timeout: Some(std::time::Duration::from_millis(1200)),
+            stale_timeout_max: Some(std::time::Duration::from_secs(4)),
             backoff_min: std::time::Duration::from_millis(200),
             backoff_max: std::time::Duration::from_secs(2),
             healthy_reset: std::time::Duration::from_secs(5),
@@ -5303,6 +5508,7 @@ SERVICE_NAME: WireGuardTunnel$office
         let tuning = super::StreamTuning {
             quiet_warn: std::time::Duration::from_secs(30),
             stale_timeout: None,
+            stale_timeout_max: None,
             backoff_min: std::time::Duration::from_millis(150),
             backoff_max: std::time::Duration::from_secs(2),
             healthy_reset: std::time::Duration::from_secs(5),
@@ -5408,6 +5614,7 @@ SERVICE_NAME: WireGuardTunnel$office
         let tuning = super::StreamTuning {
             quiet_warn: std::time::Duration::from_secs(30),
             stale_timeout: None,
+            stale_timeout_max: None,
             backoff_min: std::time::Duration::from_secs(1),
             backoff_max: std::time::Duration::from_secs(4),
             healthy_reset: std::time::Duration::from_secs(30),
@@ -5467,5 +5674,155 @@ SERVICE_NAME: WireGuardTunnel$office
             "expected stderr reason in status, got {statuses:?}"
         );
         assert_eq!(lines, vec!["back-online"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_quiet_reconnect_backs_off_without_duplicates_or_markers() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let spawn_times = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let spawn_times_cl = spawn_times.clone();
+
+        // Simulate a quiet source that replays the exact same 2-line backlog on every reconnect.
+        // Base stale = 350 ms, cap = 1400 ms -> spawn gaps should grow (~400ms, ~400ms, ~750ms, ~1450ms)
+        // instead of repeating every 400 ms.
+        let tuning = super::StreamTuning {
+            quiet_warn: std::time::Duration::from_millis(150),
+            stale_timeout: Some(std::time::Duration::from_millis(350)),
+            stale_timeout_max: Some(std::time::Duration::from_millis(1400)),
+            backoff_min: std::time::Duration::from_millis(50),
+            backoff_max: std::time::Duration::from_millis(200),
+            healthy_reset: std::time::Duration::from_secs(5),
+            backlog_settle: std::time::Duration::from_millis(80),
+            empty_connect_confirm: std::time::Duration::from_millis(200),
+            poll_tick: std::time::Duration::from_millis(50),
+        };
+
+        super::spawn_stream_with(
+            "quiet-backoff-test".into(),
+            move |_first| {
+                super::lock_unpoisoned(&spawn_times_cl).push(std::time::Instant::now());
+                Ok(sh_cmd("printf 'quiet-1\\nquiet-2\\n'; exec sleep 30"))
+            },
+            || true,
+            tuning,
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, markers, _statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(5), |_, _, _| {
+                super::lock_unpoisoned(&spawn_times).len() >= 5
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+
+        let times = super::lock_unpoisoned(&spawn_times).clone();
+        assert!(times.len() >= 5, "expected at least 5 spawns, got {}", times.len());
+        let gap_1_2 = times[1].duration_since(times[0]); // initial session -> reconnect #1 (base ~350ms)
+        let gap_2_3 = times[2].duration_since(times[1]); // reconnect #1 (0 new lines) -> #2 (base ~350ms)
+        let gap_3_4 = times[3].duration_since(times[2]); // reconnect #2 (0 new lines) -> #3 (doubled ~700ms)
+        let gap_4_5 = times[4].duration_since(times[3]); // reconnect #3 (0 new lines) -> #4 (cap ~1400ms)
+        assert!(
+            gap_3_4 > gap_2_3 + std::time::Duration::from_millis(200),
+            "expected quiet backoff doubling: gap_1_2={gap_1_2:?} gap_2_3={gap_2_3:?} gap_3_4={gap_3_4:?} gap_4_5={gap_4_5:?}"
+        );
+        assert!(
+            gap_4_5 > gap_3_4 + std::time::Duration::from_millis(400),
+            "expected further quiet backoff up to cap: gap_3_4={gap_3_4:?} gap_4_5={gap_4_5:?}"
+        );
+        assert_eq!(lines, vec!["quiet-1", "quiet-2"]);
+        assert!(markers.is_empty(), "expected zero markers on quiet refresh, got {markers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_quiet_backoff_recovers_hung_command_within_cap_and_resets_on_new_line() {
+        let (tx, rx) = super::tab_channel();
+        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconnect_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = eframe::egui::Context::default();
+        let spawn_times = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let spawn_times_cl = spawn_times.clone();
+
+        let tuning = super::StreamTuning {
+            quiet_warn: std::time::Duration::from_millis(150),
+            stale_timeout: Some(std::time::Duration::from_millis(350)),
+            stale_timeout_max: Some(std::time::Duration::from_millis(1000)),
+            backoff_min: std::time::Duration::from_millis(50),
+            backoff_max: std::time::Duration::from_millis(200),
+            healthy_reset: std::time::Duration::from_secs(5),
+            backlog_settle: std::time::Duration::from_millis(80),
+            empty_connect_confirm: std::time::Duration::from_millis(200),
+            poll_tick: std::time::Duration::from_millis(50),
+        };
+
+        super::spawn_stream_with(
+            "quiet-reset-test".into(),
+            move |_first| {
+                let n = {
+                    let mut st = super::lock_unpoisoned(&spawn_times_cl);
+                    st.push(std::time::Instant::now());
+                    st.len()
+                };
+                match n {
+                    // 1..=3: quiet backlog only (attempt 2 doubles to 700ms; attempt 3 hits 1000ms cap)
+                    1..=3 => Ok(sh_cmd("printf 'b1\\nb2\\n'; exec sleep 30")),
+                    // 4: recovers a genuinely new line after bounded cap, then hangs silently ->
+                    //    must reset threshold back to 350 ms!
+                    4 => Ok(sh_cmd(
+                        "printf 'b1\\nb2\\nlive-after-quiet\\n'; exec sleep 30",
+                    )),
+                    // 5+: recovers the fast post-reset line
+                    _ => Ok(sh_cmd(
+                        "printf 'b1\\nb2\\nlive-after-quiet\\nrecovered-fast\\n'; exec sleep 30",
+                    )),
+                }
+            },
+            || true,
+            tuning,
+            tx,
+            children.clone(),
+            reconnect_req,
+            stop_flag.clone(),
+            ctx,
+        );
+
+        let (lines, _markers, _statuses) =
+            collect_tab_msgs(&rx, std::time::Duration::from_secs(7), |l, _, _| {
+                l.iter().any(|s| s == "recovered-fast")
+            });
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        for c in super::lock_unpoisoned(&children).drain(..) {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+
+        let times = super::lock_unpoisoned(&spawn_times).clone();
+        assert!(times.len() >= 5, "expected 5 spawns, got {}", times.len());
+        let backed_off_gap = times[3].duration_since(times[2]); // ~700 ms (backed off)
+        let post_reset_gap = times[4].duration_since(times[3]); // ~350 ms (reset after live-after-quiet)
+        assert!(
+            backed_off_gap >= std::time::Duration::from_millis(650),
+            "expected backed-off gap >= 650 ms before recovery, got {backed_off_gap:?}"
+        );
+        assert!(
+            post_reset_gap < std::time::Duration::from_millis(750),
+            "expected fast post-reset recovery (<750 ms, base 350 ms), got {post_reset_gap:?}"
+        );
+        assert_eq!(lines, vec!["b1", "b2", "live-after-quiet", "recovered-fast"]);
     }
 }
