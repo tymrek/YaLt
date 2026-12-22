@@ -23,6 +23,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - "If YaLt freezes" diagnostic checklist in `README.md`.
 
 ### Changed
+- **Toolbar clear-filter vs. Clear view UX (`2026-12-22`, D-003):**
+  - Added an inline **`×`** button inside the right edge of the filter field (shown only when
+    non-empty) and **`Esc`**-to-clear when the filter field has focus; both clear only the filter
+    text without touching the log view, buffer, or selection.
+  - Renamed stream **`clear`** to **`Clear view`** and moved it to the far right end of the
+    toolbar (disabled when empty, intentionally no keyboard shortcut), adding explicit hover
+    tooltips across toolbar and status controls.
+  - Replaced immediate irreversible clearing with a **10-second Undo** banner
+    (`Cleared 1,240 lines — Undo`) that restores cleared lines in chronological order alongside
+    any lines arriving during the window, bounded within the existing per-tab `MAX_LINES` (5,000)
+    buffer cap (a second clear replaces the first undo).
 - Bumped `eframe`/`egui` from `0.31` to `0.38` (and Windows `wgpu` from `24` to `30`), which switches font rendering to the fontations stack and removes the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and yanked `owned_ttf_parser` dependencies.
 - Raised minimum supported Rust (`rust-version`) from `1.88` to `1.95`, required by eframe/egui 0.38.
 - Replaced fixed 10 s reconnect retries with exponential backoff (`2 s → 4 s → 8 s → 16 s → 30 s`,

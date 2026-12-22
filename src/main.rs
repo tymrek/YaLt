@@ -37,6 +37,9 @@ const QUIET_WARN_SECS: u64 = 30;
 const RECONNECT_BACKOFF_MIN_SECS: u64 = 2;
 const RECONNECT_BACKOFF_MAX_SECS: u64 = 30;
 const HEALTH_CMD_TIMEOUT_SECS: u64 = 30;
+const CLEAR_UNDO_WINDOW: Duration = Duration::from_secs(10);
+const FILTER_INPUT_WIDTH: f32 = 260.0;
+const FILTER_CLEAR_BTN_WIDTH: f32 = 18.0;
 
 fn default_tab_mode() -> String {
     "stream".into()
@@ -992,12 +995,28 @@ impl DigestWatcher {
     }
 }
 
+/// Cleared lines held temporarily so "Clear view" can be undone without a confirmation dialog.
+/// Counts toward `MAX_LINES` alongside `Tab::lines` so per-tab memory stays bounded.
+struct PendingClear {
+    /// Cleared lines in ascending `seq` order.
+    lines: VecDeque<(u64, String)>,
+    /// Number of lines originally cleared when "Clear view" was triggered.
+    original_count: usize,
+    /// Monotonic deadline after which the held copy is dropped.
+    expires_at: Instant,
+    /// Scroll state before clearing so Undo returns the reader in place.
+    was_pinned: bool,
+    saved_offset: f32,
+}
+
 struct Tab {
     title: String,
     /// (sequence number, raw line). Sequence numbers survive the ring buffer
     /// dropping old lines, so a selection stays on the lines it was made on.
     lines: VecDeque<(u64, String)>,
     next_seq: u64,
+    /// Cleared lines kept for `CLEAR_UNDO_WINDOW` after "Clear view" (bounded with `lines`).
+    pending_clear: Option<PendingClear>,
     /// Selected lines (by sequence number) and the anchor for shift-click ranges.
     picked: BTreeSet<u64>,
     anchor: Option<u64>,
@@ -1013,6 +1032,9 @@ struct Tab {
     /// Manual reconnect signal for `Kind::Stream` tabs.
     reconnect_req: Arc<AtomicBool>,
     filter: String,
+    /// Tracks whether this tab's filter input held focus at the end of the previous frame
+    /// (egui's `begin_pass` clears focus on `Escape` before `ui()` runs).
+    filter_focused: bool,
     follow: bool,
     kind: Kind,
     /// Scroll state, per tab: `pinned` = sitting at the newest line and staying there.
@@ -2784,6 +2806,7 @@ impl App {
                     title: tc.title.clone(),
                     lines: VecDeque::new(),
                     next_seq: 0,
+                    pending_clear: None,
                     picked: BTreeSet::new(),
                     anchor: None,
                     unread: 0,
@@ -2794,6 +2817,7 @@ impl App {
                     rx,
                     reconnect_req,
                     filter: String::new(),
+                    filter_focused: false,
                     follow: true,
                     kind,
                     pinned: true,
@@ -2827,6 +2851,7 @@ impl App {
                 title: "Digest".into(),
                 lines: VecDeque::new(),
                 next_seq: 0,
+                pending_clear: None,
                 picked: BTreeSet::new(),
                 anchor: None,
                 unread: 0,
@@ -2837,6 +2862,7 @@ impl App {
                 rx,
                 reconnect_req: Arc::new(AtomicBool::new(false)),
                 filter: String::new(),
+                filter_focused: false,
                 follow: false,
                 kind: Kind::File,
                 pinned: false,
@@ -2940,25 +2966,10 @@ impl App {
                 count += 1;
                 match m {
                     Msg::Line(l) => {
-                        t.lines.push_back((t.next_seq, l));
-                        t.next_seq += 1;
-                        if t.lines.len() > MAX_LINES {
-                            if let Some((old, _)) = t.lines.pop_front() {
-                                t.picked.remove(&old);
-                            }
-                        }
-                        if i != self.sel {
-                            t.unread += 1;
-                        }
+                        t.push_line(l, i != self.sel);
                     }
                     Msg::Marker(l) => {
-                        t.lines.push_back((t.next_seq, l));
-                        t.next_seq += 1;
-                        if t.lines.len() > MAX_LINES {
-                            if let Some((old, _)) = t.lines.pop_front() {
-                                t.picked.remove(&old);
-                            }
-                        }
+                        t.push_line(l, false);
                     }
                     Msg::Replace(v) => {
                         let sig = problem_signature(&v);
@@ -3006,6 +3017,7 @@ fn apply_replace(t: &mut Tab, v: Vec<String>, sig: String, is_selected: bool) ->
     // Keep the selection across a refresh only if nothing is selected;
     // otherwise hold the old content so a copy in progress isn't lost.
     if t.picked.is_empty() {
+        t.pending_clear = None;
         t.lines = v
             .into_iter()
             .enumerate()
@@ -3014,6 +3026,475 @@ fn apply_replace(t: &mut Tab, v: Vec<String>, sig: String, is_selected: bool) ->
         t.next_seq = t.lines.len() as u64;
     }
     newly_seen
+}
+
+impl Tab {
+    /// Total lines held in memory for this tab (live buffer + any pending clear undo copy).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn total_buffered_lines(&self) -> usize {
+        self.lines.len()
+            + self
+                .pending_clear
+                .as_ref()
+                .map_or(0, |p| p.lines.len())
+    }
+
+    /// Enforce the per-tab `MAX_LINES` cap across both live `lines` and any held `pending_clear`.
+    /// Drops chronologically oldest lines first: from `pending_clear` before touching live `lines`.
+    fn enforce_buffer_cap(&mut self) {
+        let pending_len = self.pending_clear.as_ref().map_or(0, |p| p.lines.len());
+        let total = self.lines.len().saturating_add(pending_len);
+        if total <= MAX_LINES {
+            return;
+        }
+        let mut excess = total - MAX_LINES;
+        if let Some(p) = self.pending_clear.as_mut() {
+            while excess > 0 && !p.lines.is_empty() {
+                p.lines.pop_front();
+                excess -= 1;
+            }
+            if p.lines.is_empty() {
+                self.pending_clear = None;
+            }
+        }
+        while excess > 0 {
+            if let Some((old, _)) = self.lines.pop_front() {
+                self.picked.remove(&old);
+            } else {
+                break;
+            }
+            excess -= 1;
+        }
+    }
+
+    /// Append a line (or marker) with a monotonically increasing sequence number under `MAX_LINES`.
+    fn push_line(&mut self, line: String, count_unread: bool) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.lines.push_back((seq, line));
+        self.enforce_buffer_cap();
+        if count_unread {
+            self.unread += 1;
+        }
+    }
+
+    /// Drop any expired (or cap-evicted) pending undo buffer.
+    fn expire_pending_clear(&mut self, now: Instant) {
+        if self
+            .pending_clear
+            .as_ref()
+            .is_some_and(|p| now >= p.expires_at || p.lines.is_empty())
+        {
+            self.pending_clear = None;
+        }
+    }
+
+    /// Clear all buffered lines in this tab's view and retain them for `CLEAR_UNDO_WINDOW`.
+    /// A second clear replaces any prior pending undo immediately (no unbounded growth).
+    /// Returns `false` if the view was already empty (preserving any pending undo).
+    fn clear_view(&mut self, now: Instant) -> bool {
+        if self.lines.is_empty() {
+            return false;
+        }
+        let cleared = std::mem::take(&mut self.lines);
+        let original_count = cleared.len();
+        self.pending_clear = Some(PendingClear {
+            lines: cleared,
+            original_count,
+            expires_at: now + CLEAR_UNDO_WINDOW,
+            was_pinned: self.pinned,
+            saved_offset: self.offset,
+        });
+        self.picked.clear();
+        self.anchor = None;
+        self.pinned = true;
+        self.offset = 0.0;
+        self.jump = None;
+        self.enforce_buffer_cap();
+        true
+    }
+
+    /// Restore lines from a non-expired `pending_clear`, interleaving with any lines that arrived
+    /// meanwhile in ascending `seq` order while obeying `MAX_LINES`.
+    fn undo_clear(&mut self, now: Instant) -> bool {
+        self.expire_pending_clear(now);
+        let Some(pending) = self.pending_clear.take() else {
+            return false;
+        };
+        let current = std::mem::take(&mut self.lines);
+        self.lines = merge_lines_by_seq(pending.lines, current, MAX_LINES);
+        if !self.picked.is_empty() {
+            let valid: BTreeSet<u64> = self.lines.iter().map(|(seq, _)| *seq).collect();
+            self.picked.retain(|q| valid.contains(q));
+            if self.anchor.is_some_and(|a| !valid.contains(&a)) {
+                self.anchor = None;
+            }
+        }
+        if pending.was_pinned {
+            self.pinned = true;
+            self.jump = None;
+        } else {
+            self.pinned = false;
+            self.jump = Some(pending.saved_offset);
+        }
+        true
+    }
+}
+
+/// Merge two ascending-`seq` buffers in chronological order, keeping at most the newest `cap` lines.
+fn merge_lines_by_seq(
+    mut a: VecDeque<(u64, String)>,
+    mut b: VecDeque<(u64, String)>,
+    cap: usize,
+) -> VecDeque<(u64, String)> {
+    let total = a.len().saturating_add(b.len());
+    let mut merged = VecDeque::with_capacity(total.min(cap));
+    let mut drop_count = total.saturating_sub(cap);
+
+    let mut push = |item: (u64, String)| {
+        if drop_count > 0 {
+            drop_count -= 1;
+        } else {
+            merged.push_back(item);
+        }
+    };
+
+    while let (Some(fa), Some(fb)) = (a.front(), b.front()) {
+        if fa.0 <= fb.0 {
+            if let Some(item) = a.pop_front() {
+                push(item);
+            }
+        } else if let Some(item) = b.pop_front() {
+            push(item);
+        }
+    }
+    while let Some(item) = a.pop_front() {
+        push(item);
+    }
+    while let Some(item) = b.pop_front() {
+        push(item);
+    }
+    merged
+}
+
+/// Format an integer with comma thousands separators (e.g. `1240` -> `"1,240"`).
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let len = s.len();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_undo_status(pending: &PendingClear) -> String {
+    let noun = if pending.original_count == 1 {
+        "line"
+    } else {
+        "lines"
+    };
+    let cleared = format_count(pending.original_count);
+    if pending.lines.len() == pending.original_count {
+        format!("Cleared {cleared} {noun}")
+    } else {
+        format!(
+            "Cleared {cleared} {noun} ({} restorable)",
+            format_count(pending.lines.len())
+        )
+    }
+}
+
+fn undo_remaining_secs(pending: &PendingClear, now: Instant) -> u64 {
+    let rem = pending.expires_at.saturating_duration_since(now);
+    (rem.as_millis().div_ceil(1000) as u64).max(1)
+}
+
+struct FilterInputOutcome {
+    /// True when the filter input consumed an Escape keypress this frame.
+    esc_consumed: bool,
+    /// True when the filter text was cleared via `×` or Escape.
+    cleared: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    input_id: egui::Id,
+    #[cfg_attr(not(test), allow(dead_code))]
+    field_rect: egui::Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    clear_btn_rect: Option<egui::Rect>,
+}
+
+/// Render the filter text input with an inline `×` clear button inside its right edge (visible
+/// only when non-empty) and Escape-to-clear when focused. Clears only the filter text.
+fn show_filter_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    filter: &mut String,
+    filter_focused: &mut bool,
+) -> FilterInputOutcome {
+    let input_id = ui.make_persistent_id(("filter_input", id_salt));
+    let was_focused = *filter_focused;
+    let has_focus_now = ui.ctx().memory(|m| m.has_focus(input_id));
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let stroke = if has_focus_now {
+        ui.visuals().selection.stroke
+    } else {
+        ui.visuals().widgets.inactive.bg_stroke
+    };
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(stroke)
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .inner_margin(egui::Margin::symmetric(6, 2));
+
+    let mut cleared = false;
+    let mut clear_btn_rect = None;
+    let mut is_focused_after = false;
+    let mut lost_focus = false;
+
+    let frame_resp = frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let show_clear = !filter.is_empty();
+            let spacing = ui.spacing().item_spacing.x;
+            let edit_w = if show_clear {
+                (FILTER_INPUT_WIDTH - FILTER_CLEAR_BTN_WIDTH - spacing).max(40.0)
+            } else {
+                FILTER_INPUT_WIDTH
+            };
+            let edit_resp = ui
+                .add(
+                    egui::TextEdit::singleline(filter)
+                        .id(input_id)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .desired_width(edit_w)
+                        .hint_text("text to match"),
+                )
+                .on_hover_text(
+                    "Filter visible lines by substring (case-insensitive). Press Esc while focused to clear the filter.",
+                );
+            is_focused_after = edit_resp.has_focus();
+            lost_focus = edit_resp.lost_focus();
+
+            if show_clear {
+                let btn_resp = ui
+                    .add(
+                        egui::Button::new(RichText::new("×").strong())
+                            .small()
+                            .frame_when_inactive(false)
+                            .min_size(egui::vec2(FILTER_CLEAR_BTN_WIDTH, 0.0)),
+                    )
+                    .on_hover_text("Clear filter text (does not clear the log view)");
+                btn_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        "Clear filter",
+                    )
+                });
+                clear_btn_rect = Some(btn_resp.rect);
+                if btn_resp.clicked() {
+                    filter.clear();
+                    cleared = true;
+                }
+            }
+        });
+    });
+
+    // egui's Memory::begin_pass drops keyboard focus on Escape before ui() runs, so check both
+    // current focus and the exact 1-frame transition (was_focused && lost_focus).
+    let had_focus_for_esc = is_focused_after || (was_focused && lost_focus);
+    let mut esc_consumed = false;
+    if had_focus_for_esc && esc_pressed {
+        esc_consumed = true;
+        if !filter.is_empty() {
+            filter.clear();
+            cleared = true;
+        }
+        ui.ctx().memory_mut(|m| m.surrender_focus(input_id));
+        is_focused_after = false;
+    }
+    *filter_focused = is_focused_after;
+
+    FilterInputOutcome {
+        esc_consumed,
+        cleared,
+        input_id,
+        field_rect: frame_resp.response.rect,
+        clear_btn_rect,
+    }
+}
+
+struct ToolbarActions {
+    clear_view: bool,
+    undo_clear: bool,
+    filter_esc_consumed: bool,
+    filter_cleared: bool,
+    copy_text: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    filter_input_id: egui::Id,
+    #[cfg_attr(not(test), allow(dead_code))]
+    filter_field_rect: egui::Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    filter_clear_btn_rect: Option<egui::Rect>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    clear_view_btn_rect: Option<egui::Rect>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    undo_btn_rect: Option<egui::Rect>,
+}
+
+/// Render the per-tab toolbar and (while active) the temporary undo banner.
+/// Destructive "Clear view" is separated at the far right end of the toolbar and deferred until
+/// after the frame (along with Undo) so `idx` remains valid while rendering rows.
+fn show_tab_toolbar(
+    ui: &mut egui::Ui,
+    t: &mut Tab,
+    idx: &[usize],
+    text_sel: bool,
+    now: Instant,
+) -> ToolbarActions {
+    let mut actions = ToolbarActions {
+        clear_view: false,
+        undo_clear: false,
+        filter_esc_consumed: false,
+        filter_cleared: false,
+        copy_text: None,
+        filter_input_id: egui::Id::NULL,
+        filter_field_rect: egui::Rect::NOTHING,
+        filter_clear_btn_rect: None,
+        clear_view_btn_rect: None,
+        undo_btn_rect: None,
+    };
+
+    ui.horizontal(|ui| {
+        ui.label("filter:")
+            .on_hover_text("Filter visible lines by case-insensitive substring");
+        let filter_out = show_filter_input(ui, &t.title, &mut t.filter, &mut t.filter_focused);
+        actions.filter_esc_consumed = filter_out.esc_consumed;
+        actions.filter_cleared = filter_out.cleared;
+        actions.filter_input_id = filter_out.input_id;
+        actions.filter_field_rect = filter_out.field_rect;
+        actions.filter_clear_btn_rect = filter_out.clear_btn_rect;
+
+        ui.separator();
+        if t.kind == Kind::Stream {
+            ui.checkbox(&mut t.follow, "follow")
+                .on_hover_text("Automatically scroll to new incoming log lines when at the bottom");
+            if ui
+                .button("reconnect")
+                .on_hover_text("Close and reopen the SSH stream for this tab")
+                .clicked()
+            {
+                t.reconnect_req.store(true, Ordering::Release);
+                t.status = "reconnecting…".into();
+            }
+            ui.separator();
+        }
+        if ui
+            .add_enabled(
+                !t.picked.is_empty(),
+                egui::Button::new(format!("copy selected ({})", t.picked.len())),
+            )
+            .on_hover_text("Copy the selected log lines to the clipboard")
+            .on_disabled_hover_text("Select one or more lines first to copy them")
+            .clicked()
+        {
+            actions.copy_text = Some(
+                t.lines
+                    .iter()
+                    .filter(|(q, _)| t.picked.contains(q))
+                    .map(|(_, l)| strip_ansi(l))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        if ui
+            .button("copy visible")
+            .on_hover_text("Copy all currently visible (filtered) lines to the clipboard")
+            .clicked()
+        {
+            actions.copy_text = Some(
+                idx.iter()
+                    .map(|&i| strip_ansi(&t.lines[i].1))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        if !t.picked.is_empty()
+            && ui
+                .button("deselect")
+                .on_hover_text("Clear the current line selection (Esc)")
+                .clicked()
+        {
+            t.picked.clear();
+            t.anchor = None;
+        }
+        ui.separator();
+        let mut status_rt = RichText::new(&t.status).italics();
+        if let Some(c) = status_color(&t.status) {
+            status_rt = status_rt.color(c);
+        }
+        ui.label(status_rt);
+        ui.label(format!("· {} lines", format_count(t.lines.len())));
+        if !t.picked.is_empty() || text_sel {
+            ui.label(
+                RichText::new("· paused while selected (Esc deselects)")
+                    .color(Color32::from_rgb(240, 200, 80)),
+            );
+        }
+
+        if t.kind == Kind::Stream {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let clear_resp = ui
+                    .add_enabled(!t.lines.is_empty(), egui::Button::new("Clear view"))
+                    .on_hover_text(
+                        "Clear all buffered lines from this tab's view (can be undone for 10 s; does not affect remote logs)",
+                    )
+                    .on_disabled_hover_text("View is already empty");
+                actions.clear_view_btn_rect = Some(clear_resp.rect);
+                if clear_resp.clicked() {
+                    actions.clear_view = true;
+                }
+            });
+        }
+    });
+
+    if let Some(pending) = t.pending_clear.as_ref() {
+        if now < pending.expires_at && !pending.lines.is_empty() {
+            ui.add_space(2.0);
+            let banner_frame = egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(ui.visuals().widgets.noninteractive.corner_radius)
+                .inner_margin(egui::Margin::symmetric(8, 3));
+            banner_frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format_undo_status(pending))
+                            .color(Color32::from_rgb(240, 200, 80)),
+                    );
+                    ui.label("—");
+                    let undo_resp = ui
+                        .button(RichText::new("Undo").strong())
+                        .on_hover_text(
+                            "Restore the cleared lines in chronological order, including any lines that arrived meanwhile",
+                        );
+                    actions.undo_btn_rect = Some(undo_resp.rect);
+                    if undo_resp.clicked() {
+                        actions.undo_clear = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("({} s)", undo_remaining_secs(pending, now))).weak(),
+                    );
+                });
+            });
+        }
+    }
+
+    actions
 }
 
 /// Clear an active alert when the tab is viewed; returns `Some(hash)` for the Digest tab so
@@ -3054,7 +3535,13 @@ fn format_copy_note(text: &str, what: &str, primary_status: Option<bool>) -> Str
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let now = Instant::now();
         self.drain(&ctx);
+        // Expire pending undo buffers on every tab (including unselected tabs) so memory is
+        // reclaimed promptly after CLEAR_UNDO_WINDOW.
+        for t in &mut self.tabs {
+            t.expire_pending_clear(now);
+        }
         // Fetch last frame's in-line text selection for PRIMARY on Linux/X11.
         #[cfg(target_os = "linux")]
         let auto = {
@@ -3141,6 +3628,8 @@ impl eframe::App for App {
                         let starting = self.wg_starting.load(Ordering::Acquire);
                         if ui
                             .add_enabled(!starting, egui::Button::new("Start WireGuard"))
+                            .on_hover_text("Start the configured WireGuard systemd unit")
+                            .on_disabled_hover_text("WireGuard startup already in progress")
                             .clicked()
                         {
                             start_wg_async(
@@ -3209,6 +3698,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(if self.dark { "Light mode" } else { "Dark mode" })
+                        .on_hover_text("Switch between dark and light color themes")
                         .clicked()
                     {
                         self.dark = !self.dark;
@@ -3233,6 +3723,8 @@ impl eframe::App for App {
             )
         });
         let mut clear_now = false;
+        let mut undo_clear_now = false;
+        let mut filter_cleared = false;
         let drag_from = &mut self.drag_from;
         let drag_multi = &mut self.drag_multi;
         let mut new_filter: Option<String> = None;
@@ -3263,68 +3755,23 @@ impl eframe::App for App {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            let visible_text = |t: &Tab, idx: &[usize]| -> String {
-                idx.iter()
-                    .map(|&i| strip_ansi(&t.lines[i].1))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
 
-            ui.horizontal(|ui| {
-                ui.label("filter:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut t.filter)
-                        .desired_width(260.0)
-                        .hint_text("text to match"),
-                );
-                if t.kind == Kind::Stream {
-                    ui.checkbox(&mut t.follow, "follow");
-                    // Emptying the buffer mid-frame would leave this frame's row list pointing
-                    // at lines that no longer exist (the 0.1.6 crash): clear after the frame.
-                    if ui.button("clear").clicked() {
-                        clear_now = true;
-                    }
-                    if ui.button("reconnect").clicked() {
-                        t.reconnect_req.store(true, Ordering::Release);
-                        t.status = "reconnecting…".into();
-                    }
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        !t.picked.is_empty(),
-                        egui::Button::new(format!("copy selected ({})", t.picked.len())),
-                    )
-                    .clicked()
-                {
-                    to_copy = Some(picked_text(t));
-                }
-                if ui.button("copy visible").clicked() {
-                    to_copy = Some(visible_text(t, &idx));
-                }
-                if !t.picked.is_empty() && ui.button("deselect").clicked() {
-                    t.picked.clear();
-                    t.anchor = None;
-                }
-                ui.separator();
-                let mut status_rt = RichText::new(&t.status).italics();
-                if let Some(c) = status_color(&t.status) {
-                    status_rt = status_rt.color(c);
-                }
-                ui.label(status_rt);
-                ui.label(format!("· {} lines", t.lines.len()));
-                if !t.picked.is_empty() || text_sel {
-                    ui.label(
-                        RichText::new("· paused while something is selected (Esc clears)")
-                            .color(Color32::from_rgb(240, 200, 80)),
-                    );
-                }
-            });
+            // Mutating `t.lines` mid-frame would leave `idx` pointing at lines that no longer
+            // exist (the 0.1.6 crash): defer Clear view and Undo until after the frame.
+            let toolbar = show_tab_toolbar(ui, t, &idx, text_sel, now);
+            clear_now = toolbar.clear_view;
+            undo_clear_now = toolbar.undo_clear;
+            filter_cleared = toolbar.filter_cleared;
+            if let Some(copy) = toolbar.copy_text {
+                to_copy = Some(copy);
+            }
             ui.separator();
 
             // Keyboard: Ctrl+C copies the selection (egui turns Ctrl+C into Event::Copy),
-            // unless a text field has focus; Esc clears; Ctrl+A selects everything visible.
-            let typing = ui.ctx().memory(|m| m.focused().is_some());
+            // unless a text field has focus; Esc deselects lines (when filter is focused,
+            // show_filter_input consumes Esc to clear the filter instead); Ctrl+A selects visible.
+            // Intentionally no single-key shortcut for "Clear view".
+            let typing = ui.ctx().memory(|m| m.focused().is_some()) || toolbar.filter_esc_consumed;
             if !typing {
                 let (copy, esc, all) = ui.input(|i| {
                     (
@@ -3579,12 +4026,14 @@ impl eframe::App for App {
             persist_digest_seen_async(self.digest_seen_path.clone(), hash);
         }
         if clear_now {
-            let t = &mut self.tabs[self.sel];
-            t.lines.clear();
-            t.picked.clear();
-            t.anchor = None;
-            t.pinned = true;
-            t.offset = 0.0;
+            if self.tabs[self.sel].clear_view(now) {
+                ctx.request_repaint();
+            }
+        } else if undo_clear_now && self.tabs[self.sel].undo_clear(now) {
+            ctx.request_repaint();
+        }
+        if filter_cleared {
+            ctx.request_repaint();
         }
         if let Some(text) = to_copy {
             ctx.copy_text(text);
@@ -4036,6 +4485,7 @@ mod tests {
         strip_ansi, valid_wg_name, windows_ssh_candidates, Config, DigestPoll, DigestWatcher, Kind,
         ReconnectDeduper, ReconnectEvent, Tab, RECONNECTED_MARKER,
     };
+    use eframe::egui;
     use std::collections::{BTreeSet, VecDeque};
     use std::path::{Path, PathBuf};
 
@@ -4546,6 +4996,7 @@ SERVICE_NAME: WireGuardTunnel$office
             title: "Digest".into(),
             lines: VecDeque::new(),
             next_seq: 0,
+            pending_clear: None,
             picked: BTreeSet::new(),
             anchor: None,
             unread: 0,
@@ -4556,6 +5007,7 @@ SERVICE_NAME: WireGuardTunnel$office
             rx,
             reconnect_req: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             filter: String::new(),
+            filter_focused: false,
             follow: false,
             kind: Kind::File,
             pinned: false,
@@ -5824,5 +6276,432 @@ SERVICE_NAME: WireGuardTunnel$office
             "expected fast post-reset recovery (<750 ms, base 350 ms), got {post_reset_gap:?}"
         );
         assert_eq!(lines, vec!["b1", "b2", "live-after-quiet", "recovered-fast"]);
+    }
+
+    fn dummy_stream_tab() -> Tab {
+        let (_tx, rx) = super::tab_channel();
+        Tab {
+            title: "System".into(),
+            lines: VecDeque::new(),
+            next_seq: 0,
+            pending_clear: None,
+            picked: BTreeSet::new(),
+            anchor: None,
+            unread: 0,
+            alert: false,
+            current_sig: String::new(),
+            seen_problems: String::new(),
+            status: "live".into(),
+            rx,
+            reconnect_req: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            filter: String::new(),
+            filter_focused: false,
+            follow: true,
+            kind: Kind::Stream,
+            pinned: true,
+            offset: 0.0,
+            view_h: 0.0,
+            jump: None,
+        }
+    }
+
+    fn run_toolbar_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        tab: &mut Tab,
+        now: std::time::Instant,
+    ) -> super::ToolbarActions {
+        let mut out = None;
+        let mut full_output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let f = tab.filter.to_lowercase();
+                let idx: Vec<usize> = if f.is_empty() {
+                    (0..tab.lines.len()).collect()
+                } else {
+                    (0..tab.lines.len())
+                        .filter(|&i| super::strip_ansi(&tab.lines[i].1).to_lowercase().contains(&f))
+                        .collect()
+                };
+                out = Some(super::show_tab_toolbar(ui, tab, &idx, false, now));
+            });
+        });
+        full_output.textures_delta.clear();
+        out.expect("toolbar frame ran")
+    }
+
+    fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1250.0, 780.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn click_point(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        tab: &mut Tab,
+        now: std::time::Instant,
+    ) -> super::ToolbarActions {
+        let _ = run_toolbar_frame(
+            ctx,
+            viewport_input(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            tab,
+            now,
+        );
+        run_toolbar_frame(
+            ctx,
+            viewport_input(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            tab,
+            now,
+        )
+    }
+
+    #[test]
+    fn filter_clear_x_button_only_visible_when_nonempty_and_clears_only_filter() {
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("alpha".into(), false);
+        tab.push_line("beta".into(), false);
+        tab.push_line("gamma".into(), false);
+        tab.picked.insert(1);
+
+        // Empty filter: inline × is hidden.
+        let r0 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        assert!(
+            r0.filter_clear_btn_rect.is_none(),
+            "× button must not appear when filter is empty"
+        );
+
+        // Non-empty filter: inline × appears inside the right edge of the filter field.
+        tab.filter = "beta".into();
+        let r1 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        let btn_rect = r1
+            .filter_clear_btn_rect
+            .expect("× button must appear when filter is non-empty");
+        assert!(
+            btn_rect.left() > r1.filter_field_rect.center().x
+                && btn_rect.right() <= r1.filter_field_rect.right() + 1.0,
+            "× button ({btn_rect:?}) should sit at right edge of filter field ({:?})",
+            r1.filter_field_rect
+        );
+
+        // Clicking × clears ONLY the filter; buffer, view state, and selection stay intact.
+        let r2 = click_point(&ctx, btn_rect.center(), &mut tab, now);
+        assert!(r2.filter_cleared);
+        assert!(!r2.clear_view);
+        assert!(tab.filter.is_empty());
+        assert_eq!(
+            tab.lines,
+            VecDeque::from([
+                (0, "alpha".to_string()),
+                (1, "beta".to_string()),
+                (2, "gamma".to_string()),
+            ])
+        );
+        assert_eq!(tab.picked, BTreeSet::from([1]));
+        assert!(tab.pending_clear.is_none());
+
+        // Next frame: × is hidden again.
+        let r3 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        assert!(r3.filter_clear_btn_rect.is_none());
+    }
+
+    #[test]
+    fn filter_escape_clears_only_filter_when_focused_and_leaves_buffer_and_selection() {
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("l0".into(), false);
+        tab.push_line("l1".into(), false);
+        tab.push_line("l2".into(), false);
+        tab.picked.insert(1);
+        tab.filter = "error".into();
+
+        // When NOT focused, Esc must NOT clear the filter.
+        let r0 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let r_unfocused = run_toolbar_frame(
+            &ctx,
+            viewport_input(vec![esc_event.clone()]),
+            &mut tab,
+            now,
+        );
+        assert!(!r_unfocused.filter_esc_consumed);
+        assert_eq!(tab.filter, "error");
+
+        // Focus the filter input, then press Esc.
+        ctx.memory_mut(|m| m.request_focus(r0.filter_input_id));
+        let _ = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        assert!(ctx.memory(|m| m.has_focus(r0.filter_input_id)));
+
+        let r_focused = run_toolbar_frame(&ctx, viewport_input(vec![esc_event.clone()]), &mut tab, now);
+        assert!(r_focused.filter_esc_consumed);
+        assert!(r_focused.filter_cleared);
+        assert!(!r_focused.clear_view);
+        assert!(tab.filter.is_empty());
+        assert!(!ctx.memory(|m| m.has_focus(r0.filter_input_id)));
+        assert_eq!(tab.lines.len(), 3);
+        assert_eq!(tab.picked, BTreeSet::from([1]));
+        assert!(tab.pending_clear.is_none());
+
+        // Regression check: on the very next frame after losing focus, Esc must NOT be consumed
+        // by the filter (so a second Esc can deselect lines, and any new filter set programmatically
+        // while unfocused is untouched).
+        tab.filter = "keep".into();
+        let r_after = run_toolbar_frame(&ctx, viewport_input(vec![esc_event]), &mut tab, now);
+        assert!(!r_after.filter_esc_consumed);
+        assert_eq!(tab.filter, "keep");
+    }
+
+    #[test]
+    fn clear_view_button_is_separated_from_filter_and_round_trips_undo_via_ui() {
+        let ctx = egui::Context::default();
+        let t0 = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("first".into(), false);
+        tab.push_line("second".into(), false);
+
+        let r0 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, t0);
+        let clear_rect = r0
+            .clear_view_btn_rect
+            .expect("Clear view button should exist on Stream tab");
+        assert!(
+            clear_rect.left() - r0.filter_field_rect.right() > 200.0,
+            "Clear view ({clear_rect:?}) must be well separated from filter ({:?})",
+            r0.filter_field_rect
+        );
+        assert!(r0.undo_btn_rect.is_none());
+
+        // Click "Clear view" and apply post-frame clear.
+        let r1 = click_point(&ctx, clear_rect.center(), &mut tab, t0);
+        assert!(r1.clear_view);
+        assert!(tab.clear_view(t0));
+        assert!(tab.lines.is_empty());
+
+        // New line arrives during the 10 s undo window.
+        tab.push_line("arrived-during-window".into(), false);
+
+        // Next frame shows the Undo banner.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        let r2 = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, t1);
+        let undo_rect = r2
+            .undo_btn_rect
+            .expect("Undo button must be shown during the 10 s window");
+
+        // Click Undo and apply post-frame restore.
+        let r3 = click_point(&ctx, undo_rect.center(), &mut tab, t1);
+        assert!(r3.undo_clear);
+        assert!(tab.undo_clear(t1));
+        assert_eq!(
+            tab.lines,
+            VecDeque::from([
+                (0, "first".to_string()),
+                (1, "second".to_string()),
+                (2, "arrived-during-window".to_string()),
+            ])
+        );
+        assert!(tab.pending_clear.is_none());
+    }
+
+    #[test]
+    fn clear_view_and_undo_restores_exact_lines_and_interleaves_arrivals_in_order() {
+        let t0 = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        for i in 0..10 {
+            tab.push_line(format!("line-{i}"), false);
+        }
+        tab.pinned = false;
+        tab.offset = 120.0;
+
+        assert!(tab.clear_view(t0));
+        assert!(tab.lines.is_empty());
+        assert_eq!(tab.total_buffered_lines(), 10);
+
+        // Lines arriving during the undo window get seq 10, 11, 12.
+        for i in 10..13 {
+            tab.push_line(format!("line-{i}"), false);
+        }
+        tab.picked.insert(11);
+
+        assert!(tab.undo_clear(t0 + std::time::Duration::from_secs(5)));
+        let expected: VecDeque<(u64, String)> = (0..13).map(|i| (i, format!("line-{i}"))).collect();
+        assert_eq!(tab.lines, expected);
+        assert_eq!(tab.picked, BTreeSet::from([11]));
+        assert!(!tab.pinned);
+        assert_eq!(tab.jump, Some(120.0));
+        assert!(tab.pending_clear.is_none());
+
+        // Also verify true interleaving when sequence numbers overlap across buffers.
+        let merged = super::merge_lines_by_seq(
+            VecDeque::from([(1, "a".into()), (4, "d".into()), (7, "g".into())]),
+            VecDeque::from([(2, "b".into()), (5, "e".into()), (6, "f".into())]),
+            10,
+        );
+        assert_eq!(
+            merged,
+            VecDeque::from([
+                (1, "a".into()),
+                (2, "b".into()),
+                (4, "d".into()),
+                (5, "e".into()),
+                (6, "f".into()),
+                (7, "g".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn clear_view_undo_expires_after_window_and_drops_held_lines() {
+        let t0 = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("old-1".into(), false);
+        tab.push_line("old-2".into(), false);
+
+        assert!(tab.clear_view(t0));
+        tab.push_line("new-1".into(), false);
+
+        // Still valid before 10 s.
+        let t_before = t0 + std::time::Duration::from_secs(9);
+        tab.expire_pending_clear(t_before);
+        assert!(tab.pending_clear.is_some());
+        assert_eq!(
+            super::undo_remaining_secs(tab.pending_clear.as_ref().unwrap(), t_before),
+            1
+        );
+
+        // At 10 s, pending undo expires and is dropped.
+        let t_expired = t0 + super::CLEAR_UNDO_WINDOW;
+        tab.expire_pending_clear(t_expired);
+        assert!(tab.pending_clear.is_none());
+        assert!(!tab.undo_clear(t_expired));
+        assert_eq!(tab.lines, VecDeque::from([(2, "new-1".to_string())]));
+        assert_eq!(tab.total_buffered_lines(), 1);
+    }
+
+    #[test]
+    fn clear_view_second_clear_replaces_first_undo_and_empty_clear_is_noop() {
+        let t0 = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("a1".into(), false);
+        tab.push_line("a2".into(), false);
+
+        assert!(tab.clear_view(t0));
+        // Clicking clear on an empty view must NOT clobber the pending undo.
+        assert!(!tab.clear_view(t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(tab.total_buffered_lines(), 2);
+
+        // New line arrives, then a second clear replaces the first undo.
+        tab.push_line("b1".into(), false);
+        assert!(tab.clear_view(t0 + std::time::Duration::from_secs(2)));
+        assert_eq!(tab.total_buffered_lines(), 1);
+
+        assert!(tab.undo_clear(t0 + std::time::Duration::from_secs(3)));
+        assert_eq!(tab.lines, VecDeque::from([(2, "b1".to_string())]));
+    }
+
+    #[test]
+    fn clear_view_buffer_cap_holds_with_undo_pending() {
+        let t0 = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        for i in 0..super::MAX_LINES {
+            tab.push_line(format!("l{i}"), false);
+        }
+        assert_eq!(tab.lines.len(), super::MAX_LINES);
+
+        assert!(tab.clear_view(t0));
+        assert_eq!(tab.lines.len(), 0);
+        assert_eq!(tab.total_buffered_lines(), super::MAX_LINES);
+
+        // Push 300 new lines while undo is pending: total held must never exceed MAX_LINES.
+        for i in 0..300 {
+            tab.push_line(format!("new-{i}"), false);
+            assert!(
+                tab.total_buffered_lines() <= super::MAX_LINES,
+                "buffered lines ({}) exceeded MAX_LINES ({}) after arrival {i}",
+                tab.total_buffered_lines(),
+                super::MAX_LINES
+            );
+        }
+        assert_eq!(tab.lines.len(), 300);
+        let pending = tab.pending_clear.as_ref().expect("undo still active");
+        assert_eq!(pending.lines.len(), super::MAX_LINES - 300);
+        assert_eq!(
+            super::format_undo_status(pending),
+            "Cleared 5,000 lines (4,700 restorable)"
+        );
+
+        // Undo restores the exact MAX_LINES newest lines in ascending sequence order.
+        assert!(tab.undo_clear(t0 + std::time::Duration::from_secs(3)));
+        assert_eq!(tab.lines.len(), super::MAX_LINES);
+        assert_eq!(tab.lines.front().unwrap().0, 300);
+        assert_eq!(tab.lines.back().unwrap().0, (super::MAX_LINES + 300 - 1) as u64);
+        assert!(tab.lines.iter().zip(tab.lines.iter().skip(1)).all(|(a, b)| a.0 < b.0));
+
+        // Second scenario: a full MAX_LINES+50 burst during the undo window drains and drops undo.
+        assert!(tab.clear_view(t0 + std::time::Duration::from_secs(4)));
+        for i in 0..(super::MAX_LINES + 50) {
+            tab.push_line(format!("burst-{i}"), false);
+            assert!(tab.total_buffered_lines() <= super::MAX_LINES);
+        }
+        assert!(tab.pending_clear.is_none());
+        assert_eq!(tab.lines.len(), super::MAX_LINES);
+        assert_eq!(tab.lines.back().unwrap().1, format!("burst-{}", super::MAX_LINES + 49));
+    }
+
+    #[test]
+    fn format_count_and_undo_status_formatting() {
+        assert_eq!(super::format_count(0), "0");
+        assert_eq!(super::format_count(1), "1");
+        assert_eq!(super::format_count(999), "999");
+        assert_eq!(super::format_count(1000), "1,000");
+        assert_eq!(super::format_count(1240), "1,240");
+        assert_eq!(super::format_count(5000), "5,000");
+        assert_eq!(super::format_count(1_234_567), "1,234,567");
+
+        let now = std::time::Instant::now();
+        let single = super::PendingClear {
+            lines: VecDeque::from([(0, "only".into())]),
+            original_count: 1,
+            expires_at: now + super::CLEAR_UNDO_WINDOW,
+            was_pinned: true,
+            saved_offset: 0.0,
+        };
+        assert_eq!(super::format_undo_status(&single), "Cleared 1 line");
+
+        let many = super::PendingClear {
+            lines: (0..1240).map(|i| (i as u64, String::new())).collect(),
+            original_count: 1240,
+            expires_at: now + super::CLEAR_UNDO_WINDOW,
+            was_pinned: true,
+            saved_offset: 0.0,
+        };
+        assert_eq!(super::format_undo_status(&many), "Cleared 1,240 lines");
     }
 }

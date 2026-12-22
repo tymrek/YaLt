@@ -2,6 +2,44 @@
 
 Read this first. Newest entry at the top.
 
+## 2026-12-22T07:41-05:00: separate "Clear view" with bounded 10 s Undo and inline filter clear
+
+- **State:** Fixed the toolbar misclick defect where **`clear`** sat adjacent to the filter box
+  and wiped the log view (D-003 in `docs/decisions.md`):
+  - Added an inline **`×`** clear-filter button inside the right edge of the filter field (visible
+    only when non-empty) plus **`Esc`**-to-clear when the filter field has focus; both clear only
+    the filter text while leaving the view, buffer, and line selection intact.
+  - Renamed **`clear`** to **`Clear view`** and moved it to the far right end of the toolbar on
+    stream tabs (disabled when empty, intentionally no keyboard shortcut); added descriptive
+    tooltips to all toolbar and status-bar controls and an accessible `"Clear filter"` label on
+    `×`.
+  - Added a **10-second Undo** banner (`Cleared 1,240 lines — Undo (9 s)`) instead of a confirm
+    dialog: restores cleared lines interleaved in chronological `seq` order with any lines
+    arriving during the window and restores scroll position. Bounded strictly within the existing
+    per-tab `MAX_LINES` (`5,000`) cap (oldest held lines age out first if new lines arrive; a
+    second clear replaces the first undo; expired buffers drop across all tabs including
+    unselected ones).
+  - Updated `README.md`, `docs/decisions.md` (D-003), `CHANGELOG.md`, and `STATUS.md`.
+- **Verification:** `cargo clippy --locked --all-targets -- -D warnings` clean; `cargo test --locked`
+  **51 passed, 0 failed** (including 8 new unit + headless `egui 0.38` UI tests covering `×`,
+  focused/unfocused `Esc`, far-right separation, Undo round-trip + interleaving, expiry, second
+  clear replacement, and `MAX_LINES` cap under pending undo); release build (`cargo build --release
+  --locked`) and `tests/version.sh` verified.
+- **Not verified:** Live interactive GUI rendering / visual screenshot (headless environment with
+  no X11/Wayland display server; needs owner hands-on try from `~/yalt-clear`); Windows
+  cross-compilation (`x86_64-pc-windows-msvc`) not run.
+- **Work in progress:** branch `fix/clear-ux` off `main` (`5fb03e7`) in worktree `~/yalt-clear`
+  (owner's `~/Rust/yalt` checkout on `fix/version-git` untouched). **Not merged, not pushed.**
+- **Open questions:**
+  - Owner hands-on try of the toolbar layout, `×` / `Esc` filter clear, and `Clear view` + `Undo`
+    flow from `~/yalt-clear`, plus decision on whether to discard the uncommitted `src/main.rs`
+    diff in `~/Rust/yalt` (superseded by `fix/clear-ux`).
+  - **D-002 (SSH multiplexing):** still awaiting owner decision (carried from 2026-12-21).
+  - `SECURITY.md` still has no "Supported versions" section (carried from 2026-12-17).
+- **Next steps:** Owner reviews `.prompts/neon-report.md`, tries `./target/release/yalt` from
+  `~/yalt-clear`, decides on the uncommitted diff in `~/Rust/yalt`, and merges `fix/clear-ux`
+  into `main` when satisfied.
+
 ## 2026-12-21T15:43-05:00: quiet-source staleness backoff and SSH multiplexing proposal
 
 - **State:** Following the ~28 h soak test of `fix/stall` (`aeb7fea`), quiet stream tabs were

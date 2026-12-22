@@ -75,6 +75,42 @@ yalt --help | --version
   configured tab once and prints `SUMMARY` lines (`OK` / `QUIET` / `FAIL`). Exits `0` when
   no tab failed, `1` on failure, `2` if WireGuard is down or config is invalid/missing.
 
+### Toolbar and keyboard shortcuts
+
+Each tab's toolbar groups non-destructive filtering/copying on the left and isolates destructive
+view clearing at the far right (every control also carries a descriptive hover tooltip):
+
+- **Filter (`filter:`):** case-insensitive substring match against ANSI-stripped log lines.
+  - When non-empty, a small **`×`** button appears inside the right edge of the input field to
+    clear **only the filter text** (the log view, buffer, and selection are untouched).
+  - Pressing **`Esc`** while the filter field has focus clears the filter text and leaves the
+    filter field (without clearing line selections or buffered lines).
+- **Stream controls (`mode = "stream"`):**
+  - **`follow`** — stay pinned to the newest line when scrolled to the bottom (scrolling up
+    un-pins; `End` re-pins).
+  - **`reconnect`** — close and reopen the SSH stream for the tab immediately.
+- **Copy controls:** **`copy selected (N)`**, **`copy visible`**, and **`deselect`** (shown when
+  lines are selected).
+- **`Clear view`** (far right of the toolbar, stream tabs only):
+  - Clears all buffered lines from the tab's local view (does **not** affect remote logs).
+  - No confirmation dialog and intentionally **no keyboard shortcut** (so it cannot be triggered
+    accidentally while filtering).
+  - Keeps the cleared lines for **10 seconds** and shows an inline undo bar
+    (`Cleared 1,240 lines — Undo (9 s)`). Clicking **`Undo`** restores the cleared lines in
+    place, interleaving them in chronological order with any lines that arrived during the window.
+  - **Bounded memory:** the held undo copy shares the tab's 5,000-line buffer cap (`MAX_LINES`);
+    if new lines arrive while undo is pending, the oldest held lines age out first, and a second
+    clear replaces the first undo. After 10 seconds, the held copy is dropped.
+
+| Shortcut | Context | Action |
+|---|---|---|
+| `Esc` | Filter input focused | Clear filter text and leave the filter field (buffer and selection untouched) |
+| `Esc` | Log view focused | Deselect selected lines / text selection |
+| `Ctrl+A` | Log view focused | Select all currently visible lines |
+| `Ctrl+C` | Log view focused | Copy selected lines (or in-line text selection) to clipboard |
+| `Home` / `End` | Log view focused | Jump to top / jump to bottom and re-pin `follow` |
+| `PgUp` / `PgDn` / `↑` / `↓` | Log view focused | Scroll by page or line |
+
 ### Which version am I running?
 
 Run `yalt --version` (also shown at the top of `yalt --help`):

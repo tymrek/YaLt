@@ -120,3 +120,71 @@ editing them. Timestamps are ISO 8601 with local timezone offset.
   `ssh_args` or `~/.ssh/config` (`ControlMaster auto`, `ControlPath ...`, `ControlPersist 60`)
   without adding socket-management complexity to YaLt — though YaLt would not automatically run
   `ssh -O exit` on shutdown.
+
+---
+
+## D-003 — Separate "Clear view" from filter-clear and replace destruction with bounded 10 s Undo
+
+- **Date:** `2026-12-22T07:41-05:00`
+- **Status:** Implemented (`fix/clear-ux` off `main` `5fb03e7`)
+- **Context:** In the original toolbar, an ambiguous **`clear`** button sat right next to the
+  filter text field (separated only by the `follow` checkbox). Users frequently clicked it
+  expecting to clear the filter text and instead wiped the entire tab scrollback buffer, losing
+  the logs they were reading. Two adjacent controls with opposite consequences and an ambiguous
+  label is a design defect, not user error.
+- **Decision:**
+  1. **Inline clear-filter inside the filter field:** render the filter input in a fixed-width
+     styled frame (`260 px`, zero toolbar jitter) containing a frameless `TextEdit` and a small
+     **`×`** button inside the right edge shown **only** when the filter is non-empty. Pressing
+     **`Esc`** while the filter field has focus clears only the filter text and surrenders focus
+     without touching the buffer or line selection. (Because `egui 0.38`'s `Memory::begin_pass`
+     clears focus on `Key::Escape` before `App::ui` runs, `Tab::filter_focused` tracks the exact
+     1-frame focus transition paired with `edit_resp.lost_focus()` so `Esc` never leaks into or
+     stalls on subsequent frames.)
+  2. **Rename and separate the destructive action:** rename **`clear`** to **`Clear view`** and
+     move it to the **far right end of the toolbar** (`right_to_left` layout on stream tabs,
+     disabled when the view is empty).
+     - **Why `"Clear view"` over `"Clear lines"`:** `"Clear view"` cleanly contrasts with clearing
+       the filter and makes explicit that only YaLt's local tab display buffer is emptied — remote
+       server logs are never modified. `"Clear lines"` could still be misread as clearing selected
+       lines or truncating remote log lines.
+     - **Keyboard & accessibility:** every toolbar control carries an explicit hover tooltip (and
+       `"Clear filter"` accessible label on `×`). **`Clear view` intentionally has no keyboard
+       shortcut**, eliminating any risk of accidental invocation from keys adjacent to filter
+       editing.
+  3. **10-second bounded Undo instead of confirmation:** clicking **`Clear view`** moves `Tab::lines`
+     (zero-copy `mem::take`) into `Tab::pending_clear` with a 10 s deadline (`CLEAR_UNDO_WINDOW`),
+     saves scroll position (`was_pinned`, `saved_offset`), and displays an inline banner directly
+     below the toolbar (`Cleared 1,240 lines — Undo (9 s)`). Clicking **`Undo`** restores the
+     lines via O(n) ascending-`seq` merge (`merge_lines_by_seq`), preserving exact chronological
+     order with any lines that arrived during the 10 s window, and restores scroll position. Both
+     clear and undo execute post-frame so the current frame's filtered `idx` never goes stale
+     (preserving the 0.1.6 crash fix).
+- **Security & memory bounds:**
+  - Remote log streams are treated as hostile input (up to `64 KiB`/line at high rates).
+  - `PendingClear::lines` **counts toward the existing per-tab `MAX_LINES` (`5,000`) cap**:
+    `Tab::enforce_buffer_cap` guarantees `lines.len() + pending_clear.len() <= MAX_LINES` on every
+    insertion, evicting chronologically oldest lines from `pending_clear` first before touching
+    live `lines` (and dropping `pending_clear` immediately if emptied, updating the banner
+    truthfully as `Cleared 5,000 lines (4,700 restorable)` if trimmed).
+  - A second **`Clear view`** replaces the first pending undo immediately (no stacked undo
+    history). Clearing an already-empty view is disabled/no-op so it cannot clobber a pending
+    undo.
+  - `expire_pending_clear` runs across **all tabs** (including unselected tabs) every UI pass so
+    expired undo buffers are never retained in background tabs.
+  - Zero new dependencies; no secrets or remote state affected.
+- **Rejected alternatives:**
+  1. **Confirmation dialog ("Are you sure you want to clear?"):** Rejected — adds modal friction
+     on every intentional clear, trains users to click through blindly (negating safety), and
+     leaves the adjacent-control misclick defect in place.
+  2. **Keeping the destructive button next to the filter (or only renaming it to `"clear logs"` next
+     to `follow`):** Rejected — placing a destructive buffer wipe adjacent to filter controls
+     preserves the exact spatial hazard even with a longer label.
+  3. **Unbounded undo copy (separate `MAX_LINES` allocation alongside `Tab::lines`):** Rejected —
+     a hostile high-rate remote stream could double worst-case per-tab memory (`10,000` lines)
+     during the undo window.
+  4. **Hiding "Clear view" inside a tab context menu:** Rejected — hides a legitimate workflow
+     behind an extra click when far-right toolbar separation plus 10 s undo already makes
+     accidental clears both unlikely and painless to reverse.
+  5. **Adding a single-key shortcut for "Clear view":** Rejected — single unmodified keys near
+     filter editing invite accidental triggers; deliberate pointer click at the far right is safer.
