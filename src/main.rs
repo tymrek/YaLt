@@ -40,6 +40,8 @@ const HEALTH_CMD_TIMEOUT_SECS: u64 = 30;
 const CLEAR_UNDO_WINDOW: Duration = Duration::from_secs(10);
 const FILTER_INPUT_WIDTH: f32 = 260.0;
 const FILTER_CLEAR_BTN_WIDTH: f32 = 18.0;
+/// Toolbar width kept free at the right edge for "Clear view" (button plus a gap).
+const CLEAR_VIEW_RESERVED_WIDTH: f32 = 100.0;
 
 fn default_tab_mode() -> String {
     "stream".into()
@@ -3369,85 +3371,99 @@ fn show_tab_toolbar(
         undo_btn_rect: None,
     };
 
-    ui.horizontal(|ui| {
-        ui.label("filter:")
-            .on_hover_text("Filter visible lines by case-insensitive substring");
-        let filter_out = show_filter_input(ui, &t.title, &mut t.filter, &mut t.filter_focused);
-        actions.filter_esc_consumed = filter_out.esc_consumed;
-        actions.filter_cleared = filter_out.cleared;
-        actions.filter_input_id = filter_out.input_id;
-        actions.filter_field_rect = filter_out.field_rect;
-        actions.filter_clear_btn_rect = filter_out.clear_btn_rect;
+    ui.horizontal_top(|ui| {
+        // Keep the right-hand corner free for "Clear view": a long status message, a selection or
+        // a narrow window wraps the other controls instead of pushing it off-screen. The button is
+        // still added last so it stays far from the filter in keyboard (Tab) order too.
+        let reserved = if t.kind == Kind::Stream { CLEAR_VIEW_RESERVED_WIDTH } else { 0.0 };
+        let rest = egui::vec2(
+            (ui.available_width() - reserved).max(0.0),
+            ui.spacing().interact_size.y,
+        );
+        ui.allocate_ui_with_layout(
+            rest,
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.label("filter:")
+                    .on_hover_text("Filter visible lines by case-insensitive substring");
+                let filter_out = show_filter_input(ui, &t.title, &mut t.filter, &mut t.filter_focused);
+                actions.filter_esc_consumed = filter_out.esc_consumed;
+                actions.filter_cleared = filter_out.cleared;
+                actions.filter_input_id = filter_out.input_id;
+                actions.filter_field_rect = filter_out.field_rect;
+                actions.filter_clear_btn_rect = filter_out.clear_btn_rect;
 
-        ui.separator();
-        if t.kind == Kind::Stream {
-            ui.checkbox(&mut t.follow, "follow")
-                .on_hover_text("Automatically scroll to new incoming log lines when at the bottom");
-            if ui
-                .button("reconnect")
-                .on_hover_text("Close and reopen the SSH stream for this tab")
-                .clicked()
-            {
-                t.reconnect_req.store(true, Ordering::Release);
-                t.status = "reconnecting…".into();
-            }
-            ui.separator();
-        }
-        if ui
-            .add_enabled(
-                !t.picked.is_empty(),
-                egui::Button::new(format!("copy selected ({})", t.picked.len())),
-            )
-            .on_hover_text("Copy the selected log lines to the clipboard")
-            .on_disabled_hover_text("Select one or more lines first to copy them")
-            .clicked()
-        {
-            actions.copy_text = Some(
-                t.lines
-                    .iter()
-                    .filter(|(q, _)| t.picked.contains(q))
-                    .map(|(_, l)| strip_ansi(l))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        if ui
-            .button("copy visible")
-            .on_hover_text("Copy all currently visible (filtered) lines to the clipboard")
-            .clicked()
-        {
-            actions.copy_text = Some(
-                idx.iter()
-                    .map(|&i| strip_ansi(&t.lines[i].1))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        if !t.picked.is_empty()
-            && ui
-                .button("deselect")
-                .on_hover_text("Clear the current line selection (Esc)")
-                .clicked()
-        {
-            t.picked.clear();
-            t.anchor = None;
-        }
-        ui.separator();
-        let mut status_rt = RichText::new(&t.status).italics();
-        if let Some(c) = status_color(&t.status) {
-            status_rt = status_rt.color(c);
-        }
-        ui.label(status_rt);
-        ui.label(format!("· {} lines", format_count(t.lines.len())));
-        if !t.picked.is_empty() || text_sel {
-            ui.label(
-                RichText::new("· paused while selected (Esc deselects)")
-                    .color(Color32::from_rgb(240, 200, 80)),
-            );
-        }
+                ui.separator();
+                if t.kind == Kind::Stream {
+                    ui.checkbox(&mut t.follow, "follow")
+                        .on_hover_text("Automatically scroll to new incoming log lines when at the bottom");
+                    if ui
+                        .button("reconnect")
+                        .on_hover_text("Close and reopen the SSH stream for this tab")
+                        .clicked()
+                    {
+                        t.reconnect_req.store(true, Ordering::Release);
+                        t.status = "reconnecting…".into();
+                    }
+                    ui.separator();
+                }
+                if ui
+                    .add_enabled(
+                        !t.picked.is_empty(),
+                        egui::Button::new(format!("copy selected ({})", t.picked.len())),
+                    )
+                    .on_hover_text("Copy the selected log lines to the clipboard")
+                    .on_disabled_hover_text("Select one or more lines first to copy them")
+                    .clicked()
+                {
+                    actions.copy_text = Some(
+                        t.lines
+                            .iter()
+                            .filter(|(q, _)| t.picked.contains(q))
+                            .map(|(_, l)| strip_ansi(l))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                if ui
+                    .button("copy visible")
+                    .on_hover_text("Copy all currently visible (filtered) lines to the clipboard")
+                    .clicked()
+                {
+                    actions.copy_text = Some(
+                        idx.iter()
+                            .map(|&i| strip_ansi(&t.lines[i].1))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                if !t.picked.is_empty()
+                    && ui
+                        .button("deselect")
+                        .on_hover_text("Clear the current line selection (Esc)")
+                        .clicked()
+                {
+                    t.picked.clear();
+                    t.anchor = None;
+                }
+                ui.separator();
+                let mut status_rt = RichText::new(&t.status).italics();
+                if let Some(c) = status_color(&t.status) {
+                    status_rt = status_rt.color(c);
+                }
+                ui.label(status_rt);
+                ui.label(format!("· {} lines", format_count(t.lines.len())));
+                if !t.picked.is_empty() || text_sel {
+                    ui.label(
+                        RichText::new("· paused while selected (Esc deselects)")
+                            .color(Color32::from_rgb(240, 200, 80)),
+                    );
+                }
+            },
+        );
 
         if t.kind == Kind::Stream {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 let clear_resp = ui
                     .add_enabled(!t.lines.is_empty(), egui::Button::new("Clear view"))
                     .on_hover_text(
@@ -6703,5 +6719,67 @@ SERVICE_NAME: WireGuardTunnel$office
             saved_offset: 0.0,
         };
         assert_eq!(super::format_undo_status(&many), "Cleared 1,240 lines");
+    }
+
+    #[test]
+    fn clear_view_stays_on_screen_and_away_from_filter_in_narrow_or_busy_toolbars() {
+        let long = "ssh: connect to host 198.51.100.10 port 22: Connection timed out; retrying in 30 s";
+        for width in [1250.0, 900.0, 700.0, 500.0] {
+            for (status, picked) in [("live", false), ("live", true), (long, false), (long, true)] {
+                let ctx = egui::Context::default();
+                let now = std::time::Instant::now();
+                let mut tab = dummy_stream_tab();
+                for i in 0..1240 {
+                    tab.push_line(format!("l{i}"), false);
+                }
+                tab.status = status.into();
+                tab.filter = "abc".into();
+                if picked {
+                    tab.picked.insert(3);
+                }
+                let mut input = viewport_input(vec![]);
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 780.0),
+                ));
+                let _ = run_toolbar_frame(&ctx, input.clone(), &mut tab, now);
+                let r = run_toolbar_frame(&ctx, input, &mut tab, now);
+                let clear = r.clear_view_btn_rect.expect("Clear view on stream tab");
+                let case = format!("width={width} status={status:?} picked={picked}");
+                assert!(clear.right() <= width, "{case}: off-screen at {clear:?}");
+                assert!(
+                    clear.left() - r.filter_field_rect.right() > 60.0,
+                    "{case}: too close to filter ({clear:?} vs {:?})",
+                    r.filter_field_rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clear_view_is_not_next_to_filter_in_keyboard_focus_order() {
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        let mut tab = dummy_stream_tab();
+        tab.push_line("line".into(), false);
+        let r = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        ctx.memory_mut(|m| m.request_focus(r.filter_input_id));
+        let _ = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        let key = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // One Tab out of the filter, then Space: must not reach "Clear view".
+        let _ = run_toolbar_frame(&ctx, viewport_input(key(egui::Key::Tab)), &mut tab, now);
+        let _ = run_toolbar_frame(&ctx, viewport_input(vec![]), &mut tab, now);
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_some() && focused != Some(r.filter_input_id));
+        let r = run_toolbar_frame(&ctx, viewport_input(key(egui::Key::Space)), &mut tab, now);
+        assert!(!r.clear_view);
     }
 }

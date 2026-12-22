@@ -91,7 +91,8 @@ view clearing at the far right (every control also carries a descriptive hover t
   - **`reconnect`** — close and reopen the SSH stream for the tab immediately.
 - **Copy controls:** **`copy selected (N)`**, **`copy visible`**, and **`deselect`** (shown when
   lines are selected).
-- **`Clear view`** (far right of the toolbar, stream tabs only):
+- **`Clear view`** (far right of the toolbar, stream tabs only; the other controls wrap onto more
+  rows when space is short, so it stays visible):
   - Clears all buffered lines from the tab's local view (does **not** affect remote logs).
   - No confirmation dialog and intentionally **no keyboard shortcut** (so it cannot be triggered
     accidentally while filtering).

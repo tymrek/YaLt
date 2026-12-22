@@ -2,6 +2,20 @@
 
 Read this first. Newest entry at the top.
 
+## 2026-12-22T14:39-05:00: "Clear view" stays on screen in busy or narrow toolbars
+
+- **State:** Claude Code checked `3f0fb0e` against the task and found one defect: a long status
+  message (such as an SSH error), a selection or a window narrower than about 880 px pushed
+  **`Clear view`** off the right edge. Its corner is now reserved and the other controls wrap
+  (D-004). Everything else in the entry below stands.
+- **Verification:** two new headless UI tests (on-screen at 500 to 1250 px with short and long
+  statuses; not next to the filter in Tab order). The layout test fails on `3f0fb0e`. Toolbar
+  screenshots taken on Linux/X11 with sample data.
+- **Not verified:** hands-on use by the owner; Windows.
+- **Work in progress:** branch `fix/clear-ux` in `~/yalt-clear`. **Not merged, not pushed.**
+- **Next steps:** owner tries it; neon reviews; owner decides on the merge and on the uncommitted
+  edit in `~/Rust/yalt` (superseded by this branch).
+
 ## 2026-12-22T07:41-05:00: separate "Clear view" with bounded 10 s Undo and inline filter clear
 
 - **State:** Fixed the toolbar misclick defect where **`clear`** sat adjacent to the filter box

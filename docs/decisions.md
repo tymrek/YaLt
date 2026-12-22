@@ -188,3 +188,21 @@ editing them. Timestamps are ISO 8601 with local timezone offset.
      accidental clears both unlikely and painless to reverse.
   5. **Adding a single-key shortcut for "Clear view":** Rejected — single unmodified keys near
      filter editing invite accidental triggers; deliberate pointer click at the far right is safer.
+
+---
+
+## D-004 — Reserve the toolbar's right corner for "Clear view"; other controls wrap
+
+- **Date:** `2026-12-22T14:39-05:00`
+- **Status:** Implemented (`fix/clear-ux`); refines the placement in D-003.
+- **Context:** The toolbar was one unwrapped row, so a long status, a selection or a narrow window
+  pushed **`Clear view`** past the right edge of the window.
+- **Decision:** Keep 100 px free at the right for the button and wrap the remaining controls within
+  the rest of the width. The button is still added last, so in keyboard (Tab) order it does not
+  sit next to the filter.
+- **Rejected alternatives:**
+  1. **Laying out `Clear view` first (right to left):** puts it directly before the filter in Tab
+     order, recreating the adjacency D-003 removed.
+  2. **Truncating the status text:** hides the SSH error the user needs, and does not help narrow
+     windows.
+  3. **A minimum window width:** does not help with long statuses.
